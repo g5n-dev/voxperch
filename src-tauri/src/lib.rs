@@ -1,0 +1,123 @@
+//! Live Subtitles — macOS 实时字幕翻译。
+//!
+//! T01 窗口骨架：托盘常驻 + 悬浮字幕窗（overlay）+ 设置窗（settings，按需）。
+//! T02 起接入音频捕获（audio/），T02.5 系统 ASR 桥接（swift/ + asr/），T03 内置翻译（translate/）。
+
+mod commands;
+mod events;
+mod state;
+
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager, WindowEvent,
+};
+
+const OVERLAY_LABEL: &str = "overlay";
+const SETTINGS_LABEL: &str = "settings";
+
+/// 全局快捷键：显示/隐藏悬浮窗（架构 T01 验收：任意前台应用中生效）
+/// 字面量保留供文档/日志对齐（注册处用 Shortcut 结构体构造）
+#[allow(dead_code)]
+const TOGGLE_SHORTCUT: &str = "CmdOrControl+Shift+L";
+
+pub fn run() {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
+
+    // 全局快捷键 Cmd+Shift+L：任意前台应用中显隐悬浮窗（插件只注册一次，handler 在此定义）
+    let shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyL);
+    let shortcut_clone = shortcut;
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_store::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, _s, event| {
+                    if event.state == ShortcutState::Pressed {
+                        toggle_overlay(app);
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![
+            commands::show_overlay,
+            commands::hide_overlay,
+            commands::open_settings,
+            commands::app_version,
+            commands::window_info,
+        ])
+        .setup(move |app| {
+            // 托盘菜单：显示/隐藏字幕、打开设置、退出
+            let toggle = MenuItem::with_id(app, "toggle", "显示/隐藏字幕", true, None::<&str>)?;
+            let settings = MenuItem::with_id(app, "settings", "打开设置…", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 Live Subtitles", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&toggle, &settings, &quit])?;
+
+            let _tray = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "toggle" => toggle_overlay(app),
+                    "settings" => open_settings_window(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_overlay(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            // 注册全局快捷键（插件与 handler 已在 Builder 链注册，这里只登记快捷键本身）
+            use tauri_plugin_global_shortcut::GlobalShortcutExt;
+            app.global_shortcut().register(shortcut_clone)?;
+
+            // overlay 初始居中偏下，避免遮挡
+            if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
+                let _ = overlay.set_position(tauri::PhysicalPosition::new(320, 760));
+            }
+
+            tracing_setup();
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // overlay 点关闭 = 隐藏（托盘常驻）；settings 点关闭 = 隐藏
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+/// tracing 极简初始化（T01 占位，后续任务换 env_logger/tracing-subscriber）
+fn tracing_setup() {
+    // 保持零依赖占位：日志走 eprintln!，后续任务引入结构化日志
+}
+
+/// 显隐悬浮窗（托盘菜单 / 左键托盘 / 全局快捷键共用）
+fn toggle_overlay(app: &tauri::AppHandle) {
+    if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
+        if overlay.is_visible().unwrap_or(false) {
+            let _ = overlay.hide();
+        } else {
+            let _ = overlay.show();
+            // 不抢焦点：show 后不 set_focus（悬浮窗 focus:false）
+        }
+    }
+}
+
+/// 打开（或显示已存在的）设置窗
+fn open_settings_window(app: &tauri::AppHandle) {
+    if let Some(settings) = app.get_webview_window(SETTINGS_LABEL) {
+        let _ = settings.show();
+        let _ = settings.set_focus();
+    }
+}

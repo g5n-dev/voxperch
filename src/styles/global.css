@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+/* 悬浮窗全局样式：透明背景 + 毛玻璃字幕条（architecture 3. 文件列表 styles/global.css） */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* 字幕条毛玻璃容器 */
+.subtitle-glass {
+  background: rgba(20, 20, 24, 0.55);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+}
+
+/* partial 当前行微微高亮，与 final 定稿行区分 */
+.partial-line {
+  color: rgba(255, 255, 255, 0.96);
+}
+
+.final-line {
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.translated-line {
+  color: rgba(140, 200, 255, 0.92);
+}

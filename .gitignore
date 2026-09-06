@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# Rust
+src-tauri/target/
+src-tauri/gen/
+
+# Node
+node_modules/
+dist/
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+
+# 日志
+*.log
