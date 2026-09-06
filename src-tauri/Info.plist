@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- T02.5 系统 Speech ASR（TCC 要求；缺失 = 授权请求直接崩溃） -->
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Live Subtitles 使用系统语音识别在本机将音频转写为实时字幕，音频不会离开设备。</string>
+    <!-- T02 麦克风源（P2 场景；M1 系统声卡 Tap 不需要，预置避免后补 -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Live Subtitles 使用麦克风采集音频用于实时字幕转写。</string>
+</dict>
+</plist>

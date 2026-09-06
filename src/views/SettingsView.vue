@@ -2,6 +2,7 @@
 import { onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 
+import AsrModePicker from "@/components/AsrModePicker.vue";
 import AudioSourcePicker from "@/components/AudioSourcePicker.vue";
 import { useSessionStore } from "@/stores/session";
 import { useSettingsStore } from "@/stores/settings";
@@ -95,37 +96,10 @@ onMounted(() => {
       <AudioSourcePicker />
     </section>
 
-    <!-- 识别模式 -->
-    <section class="mb-6" data-testid="settings-asr-mode">
-      <h2 class="mb-2 text-sm font-medium text-neutral-300">识别模式</h2>
-      <div class="flex flex-col gap-2 text-sm">
-        <label class="flex items-center gap-2">
-          <input
-            type="radio"
-            name="asr-mode"
-            value="system-auto"
-            :checked="settings.asrMode === 'system-auto'"
-            data-testid="asr-mode-system-auto"
-            @change="settings.setAsrMode('system-auto')"
-          />
-          系统自动（默认，本机识别）
-        </label>
-        <label class="flex items-center gap-2">
-          <input
-            type="radio"
-            name="asr-mode"
-            value="system-ondevice"
-            :checked="settings.asrMode === 'system-ondevice'"
-            data-testid="asr-mode-system-ondevice"
-            @change="settings.setAsrMode('system-ondevice')"
-          />
-          仅本机 + 语言校验
-        </label>
-        <label class="flex items-center gap-2 opacity-50" title="whisper 高精度档（M2）">
-          <input type="radio" name="asr-mode" value="whisper" disabled />
-          whisper 高精度档（即将支持）
-        </label>
-      </div>
+    <!-- 识别模式 + 语言（T02.5：AsrModePicker 含授权状态/语言可用性） -->
+    <section class="mb-6" data-testid="settings-asr">
+      <h2 class="mb-2 text-sm font-medium text-neutral-300">语音识别</h2>
+      <AsrModePicker />
     </section>
 
     <!-- 翻译 -->

@@ -25,6 +25,8 @@ impl EventSink for LevelCounter {
         }
     }
     fn heartbeat(&self, _p: live_subtitles_lib::events::HeartbeatPayload) {}
+    fn subtitle_partial(&self, _p: live_subtitles_lib::events::SubtitlePartialPayload) {}
+    fn subtitle_line(&self, _p: live_subtitles_lib::events::SubtitleLinePayload) {}
     fn error(&self, _p: live_subtitles_lib::events::ErrorPayload) {}
 }
 
@@ -43,6 +45,12 @@ fn pipeline_level_events_real_audio() {
         }
         fn heartbeat(&self, p: live_subtitles_lib::events::HeartbeatPayload) {
             self.0.heartbeat(p)
+        }
+        fn subtitle_partial(&self, p: live_subtitles_lib::events::SubtitlePartialPayload) {
+            self.0.subtitle_partial(p)
+        }
+        fn subtitle_line(&self, p: live_subtitles_lib::events::SubtitleLinePayload) {
+            self.0.subtitle_line(p)
         }
         fn error(&self, p: live_subtitles_lib::events::ErrorPayload) {
             self.0.error(p)

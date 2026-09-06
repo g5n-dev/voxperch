@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use live_subtitles_lib::audio::{create_source, AudioSource, TARGET_RATE};
+use live_subtitles_lib::audio::{create_source, TARGET_RATE};
 
 #[test]
 #[ignore] // 需要真实音频输出设备，CI/无头环境跳过

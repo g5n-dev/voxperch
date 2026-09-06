@@ -1,5 +1,6 @@
 //! 管道编排（T02 范围：音频捕获 → 电平事件 → 下游采样流；
-//! T02.5 接 ASR 桥、T03 接翻译、T03.5 补 watchdog/自动恢复）。
+//! T02.5 起 ASR 桥接管采样流：partial/final → subtitle 事件；
+//! T03 接翻译、T03.5 补 watchdog/自动恢复）。
 
 pub mod level;
 
@@ -8,56 +9,146 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::asr::system::SystemSpeechEngine;
+use crate::asr::{AsrError, AsrMode, AsrSink};
 use crate::audio::{AudioError, AudioSource, CaptureHandle, SourceKind, SampleReceiver, TARGET_RATE};
-use crate::events::{AudioLevelPayload, ErrorPayload, HeartbeatPayload};
+use crate::events::{
+    AudioLevelPayload, ErrorPayload, HeartbeatPayload, SubtitleLinePayload, SubtitlePartialPayload,
+};
 
 /// 心跳间隔（架构 D8：每 5s）
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// 事件出口（Tauri AppHandle 的事件转发闭包，避免 pipeline 直接依赖 tauri 类型）
-pub trait EventSink: Send {
+/// partial 渲染节流（架构 R10-③：≥150ms 合并一次，避免逐 token 重排）
+const PARTIAL_THROTTLE: Duration = Duration::from_millis(150);
+
+/// 事件出口（Tauri AppHandle 的事件转发闭包，避免 pipeline 直接依赖 tauri 类型）。
+/// Send+Sync+'static：被电平线程与 ASR 线程（Speech 回调触达）共享
+pub trait EventSink: Send + Sync + 'static {
     fn audio_level(&self, payload: AudioLevelPayload);
     fn heartbeat(&self, payload: HeartbeatPayload);
+    fn subtitle_partial(&self, payload: SubtitlePartialPayload);
+    fn subtitle_line(&self, payload: SubtitleLinePayload);
     fn error(&self, payload: ErrorPayload);
 }
 
-/// 运行中的管道（音频源 + 分发线程）
+fn asr_error_payload(e: &AsrError) -> ErrorPayload {
+    ErrorPayload {
+        code: e.code().to_string(),
+        user_hint: e.user_hint(),
+        detail: Some(e.to_string()),
+    }
+}
+
+/// ASR → 事件转发（管道线程持有；Speech 框架线程回调进入此 sink）
+struct AsrEventSink {
+    sink: std::sync::Arc<dyn EventSink>,
+    /// partial 节流：上次发出时间
+    last_partial: Mutex<Instant>,
+    /// 上次 partial 文本（去重）
+    last_partial_text: Mutex<String>,
+}
+
+impl AsrSink for AsrEventSink {
+    fn partial(&self, text: &str) {
+        // R10 三层治理之渲染节流：150ms 内合并；文本相同不重发
+        let mut last = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() < PARTIAL_THROTTLE {
+            return;
+        }
+        let mut last_text = self
+            .last_partial_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *last_text == text {
+            return;
+        }
+        *last = Instant::now();
+        *last_text = text.to_string();
+        self.sink.subtitle_partial(SubtitlePartialPayload {
+            text: text.to_string(),
+        });
+    }
+
+    fn final_result(&self, text: &str) {
+        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.sink.subtitle_line(SubtitleLinePayload {
+            id: ulid::Ulid::new().to_string(),
+            ts,
+            source_text: text.to_string(),
+            translated_text: None,
+        });
+    }
+
+    fn asr_error(&self, err: &AsrError) {
+        log::error!("asr error: {err}");
+        self.sink.error(asr_error_payload(err));
+    }
+}
+
+/// 运行中的管道（音频源 + 分发线程 + ASR 消费线程）
 pub struct Pipeline {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 捕获句柄（Drop 自动停设备）
     _capture: CaptureHandle,
-    /// 16k mono 采样流转发端（T02.5 ASR 桥从这里接）
+    /// 16k mono 采样流转发端（ASR 消费线程从这里收）
     sample_tx: Option<mpsc::Sender<Vec<f32>>>,
+    /// ASR 消费线程（stop 后 join 回收）
+    asr_worker: Option<thread::JoinHandle<()>>,
     /// 管道线程 JoinHandle（stop 后短暂等待回收）
     worker: Option<thread::JoinHandle<()>>,
     started_at: Instant,
 }
 
 impl Pipeline {
-    /// 启动管道：捕获 → resample（源内完成）→ 电平/心跳事件 + 采样分流
+    /// 启动管道：捕获 → resample（源内完成）→ 电平/心跳事件 + 采样分流；
+    /// asr = Some((locale, mode)) 时启动 ASR 消费线程（T02.5）
     pub fn start(
         source: &mut dyn AudioSource,
-        sink: Box<dyn EventSink + Send + 'static>,
-        sample_tx: Option<mpsc::Sender<Vec<f32>>>,
+        sink: Box<dyn EventSink>,
+        asr: Option<(String, AsrMode)>,
     ) -> Result<Self, AudioError> {
         let kind = source.kind();
         let capture = source.start()?;
         let samples = capture.samples;
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // 下游事件汇共享给两个线程（电平/心跳线程 + ASR 消费线程）
+        let sink = std::sync::Arc::from(sink);
+
+        // ASR 消费线程（T02.5）：16k mono 流 → Speech 桥 → partial/final 事件
+        let (sample_tx, asr_worker) = if let Some((locale, mode)) = asr {
+            let (tx, rx) = mpsc::channel::<Vec<f32>>();
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let asr_sink: std::sync::Arc<dyn AsrSink> = std::sync::Arc::new(AsrEventSink {
+                sink: std::sync::Arc::clone(&sink),
+                last_partial: Mutex::new(Instant::now() - PARTIAL_THROTTLE),
+                last_partial_text: Mutex::new(String::new()),
+            });
+            let worker = thread::Builder::new()
+                .name("ls-asr".into())
+                .spawn(move || run_asr(locale, mode, rx, asr_sink, thread_stop))
+                .map_err(|e| AudioError::DeviceStart(format!("spawn asr thread: {e}")))?;
+            (Some(tx), Some(worker))
+        } else {
+            (None, None)
+        };
+
+        // 电平/心跳线程：消费捕获流并转发给 ASR（sample_tx）
         let thread_stop = std::sync::Arc::clone(&stop);
-        // sample_tx 克隆一份进线程（Sender 可克隆；stop() 时本端 take 关闭，
-        // 线程端随断流自然结束，ASR 侧收到 Disconnected）
         let thread_tx = sample_tx.clone();
         let worker = thread::Builder::new()
             .name("ls-pipeline".into())
-            .spawn(move || run_pipeline(kind, samples, sink, thread_tx, thread_stop))
+            .spawn(move || {
+                run_pipeline(kind, samples, sink, thread_tx, thread_stop)
+            })
             .map_err(|e| AudioError::DeviceStart(format!("spawn pipeline thread: {e}")))?;
 
         Ok(Self {
             stop,
             _capture: capture.handle,
             sample_tx,
+            asr_worker,
             worker: Some(worker),
             started_at: Instant::now(),
         })
@@ -71,6 +162,9 @@ impl Pipeline {
         self.sample_tx.take();
         // 回收线程（200ms 轮询间隔 + 处理余量）
         if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        if let Some(w) = self.asr_worker.take() {
             let _ = w.join();
         }
     }
@@ -94,7 +188,7 @@ impl Drop for Pipeline {
 fn run_pipeline(
     kind: SourceKind,
     samples: SampleReceiver,
-    sink: Box<dyn EventSink + Send>,
+    sink: std::sync::Arc<dyn EventSink>,
     sample_tx: Option<mpsc::Sender<Vec<f32>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -155,6 +249,55 @@ fn run_pipeline(
     );
 }
 
+/// ASR 消费主循环（T02.5）：16k mono 流 → Speech 桥 → partial/final 事件。
+/// 会话续接：final 后/55s 无 final 时 tick 重建（见 asr/system.rs）。
+fn run_asr(
+    locale: String,
+    mode: AsrMode,
+    samples: mpsc::Receiver<Vec<f32>>,
+    sink: std::sync::Arc<dyn AsrSink>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    log::info!("asr thread start: locale={locale} mode={}", mode.as_str());
+    let mut engine = SystemSpeechEngine::new(&locale, mode, sink);
+    if let Err(e) = engine.start_session() {
+        // 启动失败（未授权/语言不支持）：上报一次错误后静默等待 stop/断流退出
+        log::error!("asr start_session failed: {e}");
+        engine.report_start_error(&e);
+    } else {
+        log::info!("asr session started (locale={locale})");
+    }
+
+    let mut last_tick = Instant::now();
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        // 每块音频 append；250ms 无音频也 tick（维护会话续接）
+        match samples.recv_timeout(Duration::from_millis(250)) {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    engine.append_audio(&chunk);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                log::info!("asr stream closed");
+                break;
+            }
+        }
+        if last_tick.elapsed() >= Duration::from_millis(250) {
+            if !engine.tick() {
+                // start_session 失败后的停摆态：等待 stop（不再刷错误）
+                continue;
+            }
+            last_tick = Instant::now();
+        }
+    }
+    engine.stop();
+    log::info!("asr thread exit");
+}
+
 /// AppState 挂载的管道句柄（Mutex 保护启停互斥）
 #[derive(Default)]
 pub struct PipelineSlot {
@@ -173,6 +316,8 @@ mod tests {
         levels: AtomicUsize,
         beats: AtomicUsize,
         errors: AtomicUsize,
+        partials: AtomicUsize,
+        lines: AtomicUsize,
         last_level: std::sync::Mutex<Vec<f32>>,
     }
 
@@ -183,6 +328,12 @@ mod tests {
         }
         fn heartbeat(&self, _p: HeartbeatPayload) {
             self.beats.fetch_add(1, Ordering::Relaxed);
+        }
+        fn subtitle_partial(&self, _p: SubtitlePartialPayload) {
+            self.partials.fetch_add(1, Ordering::Relaxed);
+        }
+        fn subtitle_line(&self, _p: SubtitleLinePayload) {
+            self.lines.fetch_add(1, Ordering::Relaxed);
         }
         fn error(&self, _p: ErrorPayload) {
             self.errors.fetch_add(1, Ordering::Relaxed);
@@ -236,6 +387,8 @@ mod tests {
             levels: AtomicUsize::new(0),
             beats: AtomicUsize::new(0),
             errors: AtomicUsize::new(0),
+            partials: AtomicUsize::new(0),
+            lines: AtomicUsize::new(0),
             last_level: std::sync::Mutex::new(Vec::new()),
         });
         let s2 = StdArc::clone(&sink);
@@ -247,24 +400,30 @@ mod tests {
             fn heartbeat(&self, p: HeartbeatPayload) {
                 self.0.heartbeat(p)
             }
+            fn subtitle_partial(&self, p: SubtitlePartialPayload) {
+                self.0.subtitle_partial(p)
+            }
+            fn subtitle_line(&self, p: SubtitleLinePayload) {
+                self.0.subtitle_line(p)
+            }
             fn error(&self, p: ErrorPayload) {
                 self.0.error(p)
             }
         }
-        let (sample_tx, sample_rx) = mpsc::channel::<Vec<f32>>();
         let mut source = FakeSource { loud: true };
-        let mut pipeline = Pipeline::start(&mut source, Box::new(S(s2)), Some(sample_tx))
+        let mut pipeline = Pipeline::start(&mut source, Box::new(S(s2)), None)
             .expect("pipeline start");
         assert!(pipeline.is_running());
 
-        // 下游分流帧：10 块 × 1600 = 16000 帧（1 秒）
-        let mut frames = 0usize;
-        while let Ok(chunk) = sample_rx.recv_timeout(Duration::from_secs(2)) {
-            frames += chunk.len();
+        // 电平事件：至少收到有声窗口的非零电平（FakeSource 1s 断流后线程退出）
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let levels = sink.last_level.lock().unwrap().clone();
+            if levels.iter().any(|&l| l > 0.05) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
         }
-        assert!(frames >= TARGET_RATE, "frames={frames}");
-
-        // 电平事件：至少收到有声窗口的非零电平
         let levels = sink.last_level.lock().unwrap().clone();
         assert!(
             levels.iter().any(|&l| l > 0.05),
@@ -281,6 +440,8 @@ mod tests {
             levels: AtomicUsize::new(0),
             beats: AtomicUsize::new(0),
             errors: AtomicUsize::new(0),
+            partials: AtomicUsize::new(0),
+            lines: AtomicUsize::new(0),
             last_level: std::sync::Mutex::new(Vec::new()),
         });
         let s2 = StdArc::clone(&sink);
@@ -291,6 +452,12 @@ mod tests {
             }
             fn heartbeat(&self, p: HeartbeatPayload) {
                 self.0.heartbeat(p)
+            }
+            fn subtitle_partial(&self, p: SubtitlePartialPayload) {
+                self.0.subtitle_partial(p)
+            }
+            fn subtitle_line(&self, p: SubtitleLinePayload) {
+                self.0.subtitle_line(p)
             }
             fn error(&self, p: ErrorPayload) {
                 self.0.error(p)
