@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted } from "vue";
 
+import StatusIndicator from "@/components/StatusIndicator.vue";
+import { subscribeSubtitleStream } from "@/composables/useSubtitleStream";
 import { useSessionStore } from "@/stores/session";
 import { useSubtitlesStore } from "@/stores/subtitles";
 
@@ -8,11 +10,27 @@ import { useSubtitlesStore } from "@/stores/subtitles";
 const subtitles = useSubtitlesStore();
 const session = useSessionStore();
 
-const showStatus = ref(false);
+let unlisteners: Awaited<ReturnType<typeof subscribeSubtitleStream>> = [];
 
-onMounted(() => {
-  // T01 占位演示数据；T02.5 起由 useSubtitleStream 的真实事件接管
-  subtitles.seedDemo();
+onMounted(async () => {
+  // T02 起接真实事件流（audio-level 驱动波形；T02.5 起 subtitle-* 接管内容）
+  unlisteners = await subscribeSubtitleStream({
+    onLevel: (p) => subtitles.onLevel(p.level),
+    onError: (e) => session.onError(e),
+    onPartial: (p) => subtitles.onPartial(p.text),
+    onLine: (l) => {
+      subtitles.onFinal({
+        id: l.id,
+        ts: l.ts,
+        sourceText: l.sourceText,
+        translatedText: l.translatedText,
+      });
+    },
+  });
+});
+
+onUnmounted(() => {
+  for (const u of unlisteners) u();
 });
 
 /** 悬浮窗整体透明拖动区（data-tauri-drag-region），不拦截内容交互 */
@@ -20,14 +38,8 @@ const dragRegionProps = {
   "data-tauri-drag-region": true,
 };
 
-/** 电平条高度（audio-level 驱动，T02 接真实 PCM 电平） */
-const levelHeight = computed(() => `${4 + subtitles.audioLevel * 20}px`);
-
-const fontSize = computed(() => `${28}px`);
-
-function onBodyClick(): void {
-  showStatus.value = !showStatus.value;
-}
+/** 字幕字号（T05 接 settings.fontSize） */
+const fontSize = computed(() => `28px`);
 </script>
 
 <template>
@@ -72,19 +84,9 @@ function onBodyClick(): void {
         {{ subtitles.currentLine.text }}
       </div>
 
-      <!-- 状态指示（点击窗体切换显示，T02 起常驻电平条） -->
-      <div
-        v-if="showStatus"
-        class="mt-2 flex items-center justify-center gap-2 text-xs text-white/50"
-        data-testid="overlay-status"
-        @click="onBodyClick"
-      >
-        <span
-          class="inline-block rounded-sm bg-white/20"
-          :style="{ height: levelHeight, width: '6px' }"
-        />
-        <span>{{ session.state }}</span>
-        <span v-if="session.lastError" class="text-red-300">{{ session.lastError.userHint }}</span>
+      <!-- 状态指示：波形条 + 会话态（T02 常驻） -->
+      <div class="mt-2">
+        <StatusIndicator />
       </div>
     </div>
   </div>

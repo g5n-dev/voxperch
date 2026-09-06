@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { onMounted } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 
+import AudioSourcePicker from "@/components/AudioSourcePicker.vue";
+import { useSessionStore } from "@/stores/session";
 import { useSettingsStore } from "@/stores/settings";
 
-/** 主控面板（T01 最小版）：源选择 + 识别模式 + 翻译开关/引擎 + 目标语言；T05 完整化。 */
+/** 主控面板（T02 版）：捕获启停 + 源选择 + 识别模式 + 翻译开关/引擎 + 目标语言；T05 完整化。 */
 const settings = useSettingsStore();
+const session = useSessionStore();
 
 onMounted(() => {
   void settings.init();
@@ -15,6 +19,45 @@ const langs = [
   { value: "en", label: "English" },
   { value: "ja", label: "日本語" },
 ] as const;
+
+/** 捕获状态（capture_status 轮询） */
+interface CaptureStatus {
+  running: boolean;
+  source: string;
+  uptimeSecs: number;
+}
+
+async function refreshStatus(): Promise<void> {
+  try {
+    const st = await invoke<CaptureStatus>("capture_status");
+    session.setState(st.running ? "running" : "idle");
+  } catch {
+    /* Rust 侧未就绪时忽略 */
+  }
+}
+
+async function toggleCapture(): Promise<void> {
+  if (session.state === "running" || session.state === "starting") {
+    session.setState("idle");
+    await invoke("stop_capture");
+  } else {
+    session.setState("starting");
+    try {
+      await invoke("start_capture");
+      session.setState("running");
+    } catch (e) {
+      session.onError({
+        code: "capture-start-failed",
+        userHint: `启动捕获失败：${String(e)}`,
+      });
+    }
+  }
+  await refreshStatus();
+}
+
+onMounted(() => {
+  void refreshStatus();
+});
 </script>
 
 <template>
@@ -27,27 +70,29 @@ const langs = [
       实时字幕翻译 · 本地优先 · {{ settings.backend === "tauri-store" ? "配置已持久化" : "本地调试模式" }}
     </p>
 
+    <!-- 捕获控制 -->
+    <section class="mb-6" data-testid="settings-capture">
+      <h2 class="mb-2 text-sm font-medium text-neutral-300">字幕捕获</h2>
+      <button
+        type="button"
+        class="rounded-md px-4 py-2 text-sm font-medium transition-colors"
+        :class="
+          session.state === 'running'
+            ? 'bg-red-600 text-white hover:bg-red-500'
+            : 'bg-emerald-600 text-white hover:bg-emerald-500'
+        "
+        data-testid="capture-toggle"
+        :data-running="session.state === 'running' ? 'true' : 'false'"
+        @click="toggleCapture"
+      >
+        {{ session.state === "running" ? "停止捕获" : "开始捕获" }}
+      </button>
+    </section>
+
     <!-- 音频源 -->
     <section class="mb-6" data-testid="settings-audio-source">
       <h2 class="mb-2 text-sm font-medium text-neutral-300">音频源</h2>
-      <div class="flex gap-2">
-        <button
-          class="rounded-md px-4 py-2 text-sm"
-          :class="settings.audioSource === 'system' ? 'bg-sky-600 text-white' : 'bg-neutral-800 text-neutral-300'"
-          data-testid="audio-source-system"
-          @click="settings.setAudioSource('system')"
-        >
-          系统声音
-        </button>
-        <button
-          class="rounded-md px-4 py-2 text-sm opacity-50"
-          :class="settings.audioSource === 'mic' ? 'bg-sky-600 text-white' : 'bg-neutral-800 text-neutral-300'"
-          disabled
-          title="麦克风输入（P2）"
-        >
-          麦克风（P2）
-        </button>
-      </div>
+      <AudioSourcePicker />
     </section>
 
     <!-- 识别模式 -->
@@ -108,7 +153,7 @@ const langs = [
     </section>
 
     <p class="mt-10 text-xs text-neutral-500">
-      Cmd+Shift+L 显示/隐藏悬浮窗 · T02 起接入音频捕获
+      Cmd+Shift+L 显示/隐藏悬浮窗 · 播放任意音频可见底部波形条跳动
     </p>
   </div>
 </template>

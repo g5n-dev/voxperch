@@ -1,10 +1,14 @@
 //! Live Subtitles — macOS 实时字幕翻译。
 //!
 //! T01 窗口骨架：托盘常驻 + 悬浮字幕窗（overlay）+ 设置窗（settings，按需）。
-//! T02 起接入音频捕获（audio/），T02.5 系统 ASR 桥接（swift/ + asr/），T03 内置翻译（translate/）。
+//! T02 音频捕获层（audio/：Process Tap 主链路 + mic + SCK 兜底占位 + rubato 重采样）。
+//! T02.5 系统 ASR 桥接（swift/ + asr/），T03 内置翻译（translate/）。
 
+// audio/pipeline/events 对外可见（tests/ 集成测试冒烟用）；commands/state 进程内使用
+pub mod audio;
+pub mod events;
+pub mod pipeline;
 mod commands;
-mod events;
 mod state;
 
 use tauri::{
@@ -45,7 +49,12 @@ pub fn run() {
             commands::open_settings,
             commands::app_version,
             commands::window_info,
+            commands::start_capture,
+            commands::stop_capture,
+            commands::set_audio_source,
+            commands::capture_status,
         ])
+        .manage(state::AppState::new())
         .setup(move |app| {
             // 托盘菜单：显示/隐藏字幕、打开设置、退出
             let toggle = MenuItem::with_id(app, "toggle", "显示/隐藏字幕", true, None::<&str>)?;
@@ -97,9 +106,10 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-/// tracing 极简初始化（T01 占位，后续任务换 env_logger/tracing-subscriber）
+/// tracing 极简初始化（T02 起接 env_logger 式过滤，方便 PCM 流日志验收）
 fn tracing_setup() {
-    // 保持零依赖占位：日志走 eprintln!，后续任务引入结构化日志
+    // log crate facade → eprintln（release 静默；debug 走 stderr）
+    // 后续任务换 tracing-subscriber 结构化日志
 }
 
 /// 显隐悬浮窗（托盘菜单 / 左键托盘 / 全局快捷键共用）

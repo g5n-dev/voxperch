@@ -1,29 +1,52 @@
-//! AppState（T01 占位：T02 起挂 PipelineHandle，T03 起挂翻译引擎句柄）。
+//! AppState：管道句柄 + 会话状态（T02 起挂真实 Pipeline）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-/// 全局应用状态（T02 pipeline 接入时挂到 Builder.manage）
-#[allow(dead_code)]
-#[derive(Default)]
+use crate::audio::SourceKind;
+use crate::pipeline::PipelineSlot;
+
+/// 全局应用状态（Builder.manage 挂载）
 pub struct AppState {
-    /// 捕获会话状态（T02 pipeline 接管后替换为管道句柄）
-    pub pipeline: Mutex<PipelineHandle>,
+    /// 捕获管道（启停互斥由内层 Mutex 保护）
+    pub pipeline: PipelineSlot,
+    /// 当前选中的音频源（前端切换时更新；管道重启时生效）
+    pub source_kind: Mutex<SourceKind>,
+    /// 便捷状态查询（与前端 SessionState 对齐的字符串由命令层映射）
+    pub running: AtomicBool,
 }
 
-/// 管道句柄占位（T02 实现真实启停/线程拓扑；T01 仅保留接口形态）
-#[derive(Default)]
-pub struct PipelineHandle {
-    pub running: bool,
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-// T02 pipeline 接入前的预留接口，显式放行 dead_code
-#[allow(dead_code)]
-impl PipelineHandle {
-    pub fn start(&mut self) {
-        self.running = true;
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            pipeline: PipelineSlot::default(),
+            source_kind: Mutex::new(SourceKind::System),
+            running: AtomicBool::new(false),
+        }
     }
 
-    pub fn stop(&mut self) {
-        self.running = false;
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    pub fn set_running(&self, v: bool) {
+        self.running.store(v, Ordering::Release);
+    }
+
+    pub fn current_source_kind(&self) -> SourceKind {
+        *self.source_kind.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_source_kind(&self, kind: SourceKind) {
+        *self
+            .source_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = kind;
     }
 }
