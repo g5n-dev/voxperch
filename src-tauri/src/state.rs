@@ -1,4 +1,4 @@
-//! AppState：管道句柄 + 会话状态（T02 起挂真实 Pipeline）。
+//! AppState：管道句柄 + 会话状态（T02 起挂真实 Pipeline；T03 增翻译设置）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use crate::asr::AsrMode;
 use crate::audio::SourceKind;
 use crate::pipeline::PipelineSlot;
+use crate::translate::EngineKind;
 
 /// 全局应用状态（Builder.manage 挂载）
 pub struct AppState {
@@ -17,6 +18,12 @@ pub struct AppState {
     pub asr_locale: Mutex<String>,
     /// 识别模式（system-auto / system-ondevice）
     pub asr_mode: Mutex<AsrMode>,
+    /// 翻译开关（T03：false = ASR-only，模型不加载）
+    pub translate_enabled: Mutex<bool>,
+    /// 翻译引擎档位（T03：embedded 默认 / ollama 增强档）
+    pub translate_engine: Mutex<EngineKind>,
+    /// 目标语言简码（zh/en/ja）
+    pub target_lang: Mutex<String>,
     /// 便捷状态查询（与前端 SessionState 对齐的字符串由命令层映射）
     pub running: AtomicBool,
 }
@@ -34,6 +41,9 @@ impl AppState {
             source_kind: Mutex::new(SourceKind::System),
             asr_locale: Mutex::new("zh-CN".to_string()),
             asr_mode: Mutex::new(AsrMode::SystemAuto),
+            translate_enabled: Mutex::new(true),
+            translate_engine: Mutex::new(EngineKind::Embedded),
+            target_lang: Mutex::new("zh".to_string()),
             running: AtomicBool::new(false),
         }
     }
@@ -77,5 +87,41 @@ impl AppState {
 
     pub fn set_asr_mode(&self, mode: AsrMode) {
         *self.asr_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    pub fn translate_enabled(&self) -> bool {
+        *self.translate_enabled.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_translate_enabled(&self, v: bool) {
+        *self
+            .translate_enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = v;
+    }
+
+    pub fn current_translate_engine(&self) -> EngineKind {
+        *self.translate_engine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_translate_engine(&self, engine: EngineKind) {
+        *self
+            .translate_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = engine;
+    }
+
+    pub fn current_target_lang(&self) -> String {
+        self.target_lang
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_target_lang(&self, lang: String) {
+        *self
+            .target_lang
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = lang;
     }
 }

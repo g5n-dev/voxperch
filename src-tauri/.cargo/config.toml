@@ -1,0 +1,14 @@
+# llama-cpp-sys-2（llama.cpp）构建配置：
+# 本机 CLT 内层 /usr/include/c++/v1 残缺（历史版本残留，cstdlib 缺失），
+# 改用 SDK 内完整 libc++ 头构建（-nostdinc++ + 显式 isystem）。
+# 待系统重灌 CLT 后可移除本节。
+[target.aarch64-apple-darwin]
+rustflags = []
+
+[env]
+CXXFLAGS_aarch64_apple_darwin = "-nostdinc++ -isystem /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1"
+CFLAGS_aarch64_apple_darwin = ""
+# llama.cpp std::filesystem 需 ≥10.15；本项目用 Process Tap（13.3+）/Metal，
+# 产品最低系统即 13.0。tauri build 会向子进程注入 MACOSX_DEPLOYMENT_TARGET=10.13，
+# cargo [env] 默认不覆盖已存在变量，须 force=true 才能压过。
+MACOSX_DEPLOYMENT_TARGET = { value = "13.0", force = true }

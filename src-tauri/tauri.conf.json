@@ -58,6 +58,9 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "models/qwen2.5-1.5b-q4_k_m.gguf": "models/qwen2.5-1.5b-q4_k_m.gguf"
+    }
   }
 }

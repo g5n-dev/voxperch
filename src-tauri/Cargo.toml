@@ -27,6 +27,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 log = "0.4"
 cidre = "=0.26.2"
 rubato = "0.16"
+# T03 内置翻译：llama.cpp 绑定（Metal 加速，cmake 构建原生库）
+llama-cpp-2 = { version = "0.1.156", features = ["metal"] }
+encoding_rs = "0.8"
 
 [profile.dev]
 incremental = true

@@ -16,3 +16,7 @@ dist/
 
 # 日志
 *.log
+
+# 模型权重（~1GB，不入库；获取方式见 src-tauri/models/fetch-model.sh）
+src-tauri/models/*.gguf
+src-tauri/models/*.gguf.part

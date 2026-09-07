@@ -26,6 +26,8 @@ onMounted(async () => {
         translatedText: l.translatedText,
       });
     },
+    // T03：译文回填（subtitle-updated 按 ULID 原位更新）
+    onUpdated: (u) => subtitles.onTranslated(u.id, u.translatedText),
   });
 });
 

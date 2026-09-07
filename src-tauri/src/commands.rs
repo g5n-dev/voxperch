@@ -1,11 +1,20 @@
 //! #[tauri::command] 控制面（请求-响应）；数据推送一律走 events.rs 事件。
 
+use std::sync::Arc;
+
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 
 use crate::audio::{self, AudioError, SourceKind};
-use crate::events::{ErrorPayload, EVENT_AUDIO_LEVEL, EVENT_ERROR, EVENT_HEARTBEAT};
-use crate::pipeline::{EventSink, Pipeline};
+use crate::events::{
+    ErrorPayload, SubtitleUpdatedPayload, EVENT_AUDIO_LEVEL, EVENT_ERROR, EVENT_HEARTBEAT,
+    EVENT_SUBTITLE_PARTIAL, EVENT_SUBTITLE_LINE, EVENT_SUBTITLE_UPDATED,
+};
+use crate::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
+use crate::pipeline::{EventSink, Pipeline, TranslateConfig};
 use crate::state::AppState;
+use crate::translate::embedded::{self, EmbeddedTranslator};
+use crate::translate::ollama::{self, OllamaTranslator};
+use crate::translate::{EngineKind, TranslateError};
 
 /// 显示悬浮窗（不抢焦点）
 #[tauri::command]
@@ -129,13 +138,63 @@ impl EventSink for TauriEventSink {
         let _ = self.app.emit(EVENT_HEARTBEAT, payload);
     }
     fn subtitle_partial(&self, payload: crate::events::SubtitlePartialPayload) {
-        let _ = self.app.emit(crate::events::EVENT_SUBTITLE_PARTIAL, payload);
+        let _ = self.app.emit(EVENT_SUBTITLE_PARTIAL, payload);
     }
     fn subtitle_line(&self, payload: crate::events::SubtitleLinePayload) {
-        let _ = self.app.emit(crate::events::EVENT_SUBTITLE_LINE, payload);
+        let _ = self.app.emit(EVENT_SUBTITLE_LINE, payload);
     }
     fn error(&self, payload: ErrorPayload) {
         let _ = self.app.emit(EVENT_ERROR, payload);
+    }
+}
+
+/// Tauri 翻译事件转发 sink（T03：subtitle-updated 回填 + 错误/丢弃日志）
+struct TauriTranslateSink {
+    app: AppHandle,
+}
+
+impl TranslateSink for TauriTranslateSink {
+    fn subtitle_updated(&self, payload: SubtitleUpdatedPayload) {
+        let _ = self.app.emit(EVENT_SUBTITLE_UPDATED, payload);
+    }
+    fn error(&self, payload: ErrorPayload) {
+        let _ = self.app.emit(EVENT_ERROR, payload);
+    }
+    fn dropped(&self, line_id: &str, reason: &str) {
+        log::debug!("translate dropped line={line_id} reason={reason}");
+    }
+}
+
+/// 引擎工厂类型（复杂签名收敛：embedded → EmbeddedTranslator::load 线程内执行）
+type EngineFactoryFn = Box<
+    dyn FnOnce(
+            EngineKind,
+            Arc<dyn TranslateSink>,
+        ) -> Result<TranslateDispatcher, TranslateError>
+        + Send,
+>;
+
+/// 构建翻译引擎工厂（embedded：懒加载模型路径解析；ollama：直连客户端）
+fn make_engine_factory(app: &AppHandle, engine: EngineKind) -> Result<EngineFactoryFn, String> {
+    match engine {
+        EngineKind::Embedded => {
+            let resource_dir = app
+                .path()
+                .resource_dir()
+                .map_err(|e| format!("resource dir: {e}"))?;
+            let model_path = embedded::resolve_model_path(Some(&resource_dir));
+            Ok(Box::new(move |_kind, sink| {
+                Ok(TranslateDispatcher::start(EngineKind::Embedded, sink, move || {
+                    EmbeddedTranslator::load(&model_path)
+                }))
+            }))
+        }
+        EngineKind::Ollama => Ok(Box::new(move |_kind, sink| {
+            Ok(TranslateDispatcher::start(EngineKind::Ollama, sink, || {
+                Ok(OllamaTranslator::new())
+            }))
+        })),
+        EngineKind::Off => Err("off 档无需引擎工厂".into()),
     }
 }
 
@@ -147,7 +206,7 @@ fn audio_error_payload(e: &AudioError) -> ErrorPayload {
     }
 }
 
-/// 启动捕获（幂等：已运行直接返回 ok；T02.5 起含 ASR 管道）
+/// 启动捕获（幂等：已运行直接返回 ok；T02.5 起含 ASR 管道，T03 起含翻译 dispatcher）
 #[tauri::command]
 pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if state.is_running() {
@@ -158,7 +217,36 @@ pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     let sink: Box<dyn EventSink + Send + 'static> = Box::new(TauriEventSink { app: app.clone() });
     // ASR 配置（T02.5）：locale + mode；授权由前端先行 request_speech_authorization
     let asr = Some((state.current_asr_locale(), state.current_asr_mode()));
-    match Pipeline::start(source.as_mut(), sink, asr) {
+    // 翻译配置（T03）：off 档 None（模型不加载，ASR-only）
+    let engine = if state.translate_enabled() {
+        state.current_translate_engine()
+    } else {
+        EngineKind::Off
+    };
+    let (translate_cfg, engine_factory) = if engine != EngineKind::Off {
+        let factory = make_engine_factory(&app, engine)?;
+        (
+            Some(TranslateConfig {
+                engine,
+                target_lang: state.current_target_lang(),
+            }),
+            Some(factory),
+        )
+    } else {
+        (None, None)
+    };
+    let translate_sink: Arc<dyn TranslateSink> = Arc::new(TauriTranslateSink { app: app.clone() });
+    let translate_cfg_for_pipeline = translate_cfg.clone();
+    let engine_factory = engine_factory
+        .unwrap_or_else(|| Box::new(|_e, _s| Err(TranslateError::Cancelled)));
+    match Pipeline::start(
+        source.as_mut(),
+        sink,
+        asr,
+        translate_cfg_for_pipeline,
+        translate_sink,
+        engine_factory,
+    ) {
         Ok(p) => {
             *state
                 .pipeline
@@ -166,7 +254,7 @@ pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(p);
             state.set_running(true);
-            log::info!("capture started: kind={:?}", kind);
+            log::info!("capture started: kind={:?} translate={}", kind, engine.as_str());
             Ok(())
         }
         Err(e) => {
@@ -233,6 +321,97 @@ pub fn capture_status(state: State<'_, AppState>) -> serde_json::Value {
         "running": running,
         "source": kind,
         "uptimeSecs": uptime_secs,
+    })
+}
+
+// ===== T03 翻译控制 =====
+
+/// 翻译开关（false = ASR-only：模型不加载/已加载则随管道停止释放）
+#[tauri::command]
+pub fn set_translation_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.set_translate_enabled(enabled);
+    // 运行中热切换：重建管道（翻译链路随管道启停）
+    if state.is_running() {
+        stop_capture(state.clone())?;
+        start_capture(app, state)?;
+    }
+    Ok(())
+}
+
+/// 翻译引擎档位（embedded / ollama）；运行中热切换 = 销毁旧引擎 + 构建新引擎（≤10s）
+#[tauri::command]
+pub fn set_translate_engine(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    engine: String,
+) -> Result<(), String> {
+    let e = EngineKind::parse(&engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
+    state.set_translate_engine(e);
+    if state.is_running() && state.translate_enabled() {
+        stop_capture(state.clone())?;
+        start_capture(app, state)?;
+    }
+    Ok(())
+}
+
+/// 目标语言（zh/en/ja）；下一条字幕生效（引擎内新句即时应用）
+#[tauri::command]
+pub fn set_target_lang(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lang: String,
+) -> Result<(), String> {
+    if !matches!(lang.as_str(), "zh" | "en" | "ja") {
+        return Err(format!("unsupported target lang: {lang}"));
+    }
+    state.set_target_lang(lang);
+    // 运行中热切换：重建管道（引擎会话随管道重建，语言即时生效）
+    if state.is_running() {
+        stop_capture(state.clone())?;
+        start_capture(app, state)?;
+    }
+    Ok(())
+}
+
+/// 探测 Ollama 增强档可用性（设置页打开时轻量探测；未运行返回 false 不打扰）
+#[tauri::command]
+pub fn probe_ollama() -> serde_json::Value {
+    serde_json::json!({
+        "available": ollama::probe_enhance_model(),
+    })
+}
+
+/// 翻译链路状态（档位/丢弃计数/模型路径可用性）
+#[tauri::command]
+pub fn translation_status(app: AppHandle, state: State<'_, AppState>) -> serde_json::Value {
+    let engine = if state.translate_enabled() {
+        state.current_translate_engine()
+    } else {
+        EngineKind::Off
+    };
+    let resource_dir = app
+        .path()
+        .resource_dir()
+        .ok();
+    let model_path = embedded::resolve_model_path(resource_dir.as_deref());
+    let dispatcher_status = state
+        .pipeline
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|p| p.translate_status());
+    serde_json::json!({
+        "engine": engine.as_str(),
+        "enabled": state.translate_enabled(),
+        "targetLang": state.current_target_lang(),
+        "modelPath": model_path.to_string_lossy(),
+        "modelExists": model_path.exists(),
+        "dispatcher": dispatcher_status,
     })
 }
 

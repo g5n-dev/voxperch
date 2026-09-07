@@ -4,11 +4,12 @@
 //! T02 音频捕获层（audio/：Process Tap 主链路 + mic + SCK 兜底占位 + rubato 重采样）。
 //! T02.5 系统 ASR 桥接（swift/ + asr/），T03 内置翻译（translate/）。
 
-// audio/asr/pipeline/events 对外可见（tests/ 集成测试冒烟用）；commands/state 进程内使用
+// audio/asr/pipeline/events/translate 对外可见（tests/ 集成测试冒烟用）；commands/state 进程内使用
 pub mod asr;
 pub mod audio;
 pub mod events;
 pub mod pipeline;
+pub mod translate;
 mod commands;
 mod state;
 
@@ -59,6 +60,11 @@ pub fn run() {
             commands::asr_locales,
             commands::set_asr_language,
             commands::set_asr_mode,
+            commands::set_translation_enabled,
+            commands::set_translate_engine,
+            commands::set_target_lang,
+            commands::probe_ollama,
+            commands::translation_status,
         ])
         .manage(state::AppState::new())
         .setup(move |app| {

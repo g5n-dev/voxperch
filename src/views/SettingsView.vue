@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import AsrModePicker from "@/components/AsrModePicker.vue";
 import AudioSourcePicker from "@/components/AudioSourcePicker.vue";
+import TranslateEnginePicker from "@/components/TranslateEnginePicker.vue";
 import { useSessionStore } from "@/stores/session";
 import { useSettingsStore } from "@/stores/settings";
 
@@ -56,6 +57,18 @@ async function toggleCapture(): Promise<void> {
   await refreshStatus();
 }
 
+/** 目标语言切换同步后端（运行中热切换走 set_target_lang 重建链路） */
+async function onTargetLangChange(): Promise<void> {
+  try {
+    await invoke("set_target_lang", { lang: settings.state.targetLang });
+  } catch (e) {
+    session.onError({
+      code: "target-lang-set-failed",
+      userHint: `切换目标语言失败：${String(e)}`,
+    });
+  }
+}
+
 onMounted(() => {
   void refreshStatus();
 });
@@ -102,24 +115,17 @@ onMounted(() => {
       <AsrModePicker />
     </section>
 
-    <!-- 翻译 -->
+    <!-- 翻译（T03：引擎档位 + 目标语言） -->
     <section class="mb-6" data-testid="settings-translate">
       <h2 class="mb-2 text-sm font-medium text-neutral-300">翻译</h2>
-      <label class="mb-2 flex items-center gap-2 text-sm">
-        <input
-          type="checkbox"
-          :checked="settings.translateEnabled"
-          data-testid="translate-enabled"
-          @change="settings.setTranslateEnabled(($event.target as HTMLInputElement).checked)"
-        />
-        开启双语翻译（内置 qwen2.5:1.5b）
-      </label>
-      <div class="flex items-center gap-2 text-sm">
+      <TranslateEnginePicker />
+      <div class="mt-3 flex items-center gap-2 text-sm">
         <span class="text-neutral-400">目标语言</span>
         <select
           v-model="settings.state.targetLang"
           data-testid="target-lang"
           class="rounded-md bg-neutral-800 px-3 py-1.5"
+          @change="onTargetLangChange"
         >
           <option v-for="l in langs" :key="l.value" :value="l.value">{{ l.label }}</option>
         </select>

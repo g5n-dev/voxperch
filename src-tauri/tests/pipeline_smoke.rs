@@ -9,11 +9,21 @@ use std::time::Duration;
 
 use live_subtitles_lib::audio::{create_source, SourceKind};
 use live_subtitles_lib::events::AudioLevelPayload;
+use live_subtitles_lib::pipeline::backpressure::TranslateSink;
 use live_subtitles_lib::pipeline::{EventSink, Pipeline};
 
 struct LevelCounter {
     count: AtomicUsize,
     max_level: std::sync::Mutex<f32>,
+}
+
+/// 无翻译配置的空 sink（T03 签名扩展后冒烟仍只验电平链路）
+struct NoopTranslate;
+
+impl TranslateSink for NoopTranslate {
+    fn subtitle_updated(&self, _p: live_subtitles_lib::events::SubtitleUpdatedPayload) {}
+    fn error(&self, _p: live_subtitles_lib::events::ErrorPayload) {}
+    fn dropped(&self, _id: &str, _reason: &str) {}
 }
 
 impl EventSink for LevelCounter {
@@ -58,8 +68,18 @@ fn pipeline_level_events_real_audio() {
     }
 
     let mut source = create_source(SourceKind::System);
-    let mut pipeline = Pipeline::start(source.as_mut(), Box::new(S(s2)), None)
-        .expect("pipeline start with real tap");
+    let translate_sink: Arc<dyn TranslateSink> = Arc::new(NoopTranslate);
+    let engine_factory: live_subtitles_lib::pipeline::backpressure::EngineFactory =
+        Box::new(|_e, _s| Err(live_subtitles_lib::translate::TranslateError::Cancelled));
+    let mut pipeline = Pipeline::start(
+        source.as_mut(),
+        Box::new(S(s2)),
+        None,
+        None,
+        translate_sink,
+        engine_factory,
+    )
+    .expect("pipeline start with real tap");
 
     // 静默 2s 基线
     std::thread::sleep(Duration::from_secs(2));
