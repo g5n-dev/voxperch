@@ -2,13 +2,16 @@
 import { computed, onMounted, onUnmounted, watch } from "vue";
 
 import StatusIndicator from "@/components/StatusIndicator.vue";
+import SubtitleLine from "@/components/SubtitleLine.vue";
 import { subscribeSubtitleStream } from "@/composables/useSubtitleStream";
 import { useSessionStore } from "@/stores/session";
+import { useSettingsStore } from "@/stores/settings";
 import { useSubtitlesStore } from "@/stores/subtitles";
 
 /** 悬浮字幕窗：无装饰/置顶/透明（窗口属性在 tauri.conf.json 配置），此处负责渲染与拖动。 */
 const subtitles = useSubtitlesStore();
 const session = useSessionStore();
+const settings = useSettingsStore();
 
 let unlisteners: Awaited<ReturnType<typeof subscribeSubtitleStream>> = [];
 
@@ -16,6 +19,8 @@ let unlisteners: Awaited<ReturnType<typeof subscribeSubtitleStream>> = [];
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
 onMounted(async () => {
+  // T05：设置加载（含设置窗 onChange 推送订阅——字号/显示模式即时生效）
+  void settings.init();
   // T02 起接真实事件流（audio-level 驱动波形；T02.5 起 subtitle-* 接管内容）
   unlisteners = await subscribeSubtitleStream({
     onLevel: (p) => subtitles.onLevel(p.level),
@@ -58,8 +63,10 @@ const dragRegionProps = {
   "data-tauri-drag-region": true,
 };
 
-/** 字幕字号（T05 接 settings.fontSize） */
-const fontSize = computed(() => `28px`);
+/** 字幕字号（T05：接 settings.fontSize，设置窗改动经 plugin-store 推送即时生效） */
+const fontSize = computed(() => `${settings.state.fontSize}px`);
+/** 显示模式三档（T05：source 仅原文 / translation 仅译文 / bilingual 双语） */
+const displayMode = computed(() => settings.state.displayMode);
 
 /** 会话态（E2E 定位锚点：idle/starting/running/error…） */
 const dataState = computed(() => session.state);
@@ -76,7 +83,7 @@ const recovering = computed(() => session.recovering);
     class="flex h-screen w-screen cursor-default flex-col items-center justify-end px-6 pb-8"
     style="background: transparent"
   >
-    <div class="subtitle-glass max-w-[80vw] px-6 py-4 shadow-2xl">
+    <div class="subtitle-glass max-w-[80vw] px-6 py-4 shadow-2xl" :data-display-mode="displayMode">
       <!-- 自动恢复横幅（T03.5：watchdog 重启/翻译降级通告，非错误态） -->
       <div
         v-if="recovering"
@@ -86,31 +93,23 @@ const recovering = computed(() => session.recovering);
         {{ session.transientNotice }}
       </div>
 
-      <!-- 滚动区：最近 3 行 final（验收：滚动无闪烁） -->
+      <!-- 滚动区：最近 3 行 final（验收：滚动无闪烁；T05 按显示模式渲染） -->
       <transition-group
         name="line"
         tag="div"
         class="flex flex-col gap-1 text-center"
         data-testid="overlay-lines"
       >
-        <div
+        <SubtitleLine
           v-for="line in subtitles.visibleLines"
           :key="line.id"
-          class="final-line leading-snug"
-          :style="{ fontSize }"
-        >
-          {{ line.sourceText }}
-          <div
-            v-if="line.translatedText"
-            class="translated-line mt-0.5"
-            :style="{ fontSize: `calc(${fontSize} * 0.72)` }"
-          >
-            {{ line.translatedText }}
-          </div>
-        </div>
+          :line="line"
+          :font-size="fontSize"
+          :display-mode="displayMode"
+        />
       </transition-group>
 
-      <!-- 当前行：partial 实时刷新区（D5 第一级） -->
+      <!-- 当前行：partial 实时刷新区（D5 第一级；原文恒显——partial 无译文概念） -->
       <div
         v-if="subtitles.currentLine"
         class="partial-line mt-2 border-t border-white/10 pt-2 text-center"

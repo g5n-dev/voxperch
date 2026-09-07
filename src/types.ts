@@ -16,6 +16,9 @@ export type TranslateEngine = "off" | "embedded" | "ollama";
 /** 目标语言 */
 export type TargetLang = "zh" | "en" | "ja";
 
+/** 显示模式三档（PRD US-4：仅原文 / 仅译文 / 双语） */
+export type DisplayMode = "source" | "translation" | "bilingual";
+
 /** 单条字幕行：final 定稿原文先行，译文经 subtitle-updated 以同 ULID 回填 */
 export interface SubtitleLine {
   /** ULID，final 与译文回填共用同一 ID 关联 */
@@ -42,6 +45,8 @@ export interface AppSettings {
   targetLang: TargetLang;
   /** 悬浮窗字号（px） */
   fontSize: number;
+  /** 显示模式三档（T05） */
+  displayMode: DisplayMode;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -51,6 +56,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   translateEngine: "embedded",
   targetLang: "zh",
   fontSize: 28,
+  displayMode: "bilingual",
 };
 
 /** Rust events.rs 错误事件 payload（thiserror 分层 → {code,userHint,detail}） */

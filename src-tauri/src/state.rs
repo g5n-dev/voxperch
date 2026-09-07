@@ -1,4 +1,5 @@
-//! AppState：管道句柄 + 会话状态（T02 起挂真实 Pipeline；T03 增翻译设置）。
+//! AppState：管道句柄 + 会话状态（T02 起挂真实 Pipeline；T03 增翻译设置；
+//! T05 增历史库句柄）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -24,6 +25,9 @@ pub struct AppState {
     pub translate_engine: Mutex<EngineKind>,
     /// 目标语言简码（zh/en/ja）
     pub target_lang: Mutex<String>,
+    /// 历史库（T05：内层 None = 打开失败已降级——字幕流不受影响，面板如实提示；
+    /// Mutex 是 setup 期注入所需——manage 在 Builder 链先挂占位，setup 里 app data dir 可用后填充）
+    pub history: std::sync::Mutex<Option<std::sync::Arc<crate::history::HistoryDb>>>,
     /// 便捷状态查询（与前端 SessionState 对齐的字符串由命令层映射）
     pub running: AtomicBool,
 }
@@ -44,8 +48,17 @@ impl AppState {
             translate_enabled: Mutex::new(true),
             translate_engine: Mutex::new(EngineKind::Embedded),
             target_lang: Mutex::new("zh".to_string()),
+            history: Mutex::new(None),
             running: AtomicBool::new(false),
         }
+    }
+
+    /// 历史库句柄（T05：setup 注入后可用；降级态返回 None）
+    pub fn history(&self) -> Option<std::sync::Arc<crate::history::HistoryDb>> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_running(&self) -> bool {

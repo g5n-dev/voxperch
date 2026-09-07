@@ -33,6 +33,8 @@ encoding_rs = "0.8"
 
 # T03.5 压测切片退出路径：llama.cpp 0.1.156 Metal 静态析构 abort 需 _exit 裸退出
 libc = "0.2"
+# T05 历史库：rusqlite bundled（自带 SQLite 源码编译，零系统依赖）
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.dev]
 incremental = true

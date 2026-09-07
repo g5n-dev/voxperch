@@ -10,6 +10,7 @@ use crate::events::{
     ErrorPayload, SubtitleUpdatedPayload, EVENT_AUDIO_LEVEL, EVENT_ERROR, EVENT_HEARTBEAT,
     EVENT_SUBTITLE_PARTIAL, EVENT_SUBTITLE_LINE, EVENT_SUBTITLE_UPDATED,
 };
+use crate::history::HistoryStore;
 use crate::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
 use crate::pipeline::{
     EventSink, Pipeline, TranslateConfig, WATCHDOG_CHECK_INTERVAL, WATCHDOG_STALL_AFTER,
@@ -128,9 +129,11 @@ pub fn set_asr_mode(state: State<'_, AppState>, mode: String) -> Result<(), Stri
 
 // ===== T02 音频捕获控制 =====
 
-/// Tauri 事件转发 sink（pipeline 线程 → Webview 事件）
+/// Tauri 事件转发 sink（pipeline 线程 → Webview 事件）；T05 起附带 best-effort
+/// 历史写入：final 入库，失败只记日志（历史不可用绝不打断字幕流）。
 struct TauriEventSink {
     app: AppHandle,
+    history: Option<Arc<crate::history::HistoryDb>>,
 }
 
 impl EventSink for TauriEventSink {
@@ -144,6 +147,12 @@ impl EventSink for TauriEventSink {
         let _ = self.app.emit(EVENT_SUBTITLE_PARTIAL, payload);
     }
     fn subtitle_line(&self, payload: crate::events::SubtitleLinePayload) {
+        // T05 历史写入（best-effort）
+        if let Some(db) = self.history.as_ref() {
+            if let Err(e) = db.insert_line(&payload) {
+                log::warn!("history insert failed: {e}");
+            }
+        }
         let _ = self.app.emit(EVENT_SUBTITLE_LINE, payload);
     }
     fn error(&self, payload: ErrorPayload) {
@@ -151,13 +160,21 @@ impl EventSink for TauriEventSink {
     }
 }
 
-/// Tauri 翻译事件转发 sink（T03：subtitle-updated 回填 + 错误/丢弃日志）
+/// Tauri 翻译事件转发 sink（T03：subtitle-updated 回填 + 错误/丢弃日志）；
+/// T05 起译文回填同步写历史（best-effort）。
 struct TauriTranslateSink {
     app: AppHandle,
+    history: Option<Arc<crate::history::HistoryDb>>,
 }
 
 impl TranslateSink for TauriTranslateSink {
     fn subtitle_updated(&self, payload: SubtitleUpdatedPayload) {
+        // T05 历史回填（best-effort）
+        if let Some(db) = self.history.as_ref() {
+            if let Err(e) = db.update_translation(&payload) {
+                log::warn!("history update translation failed: {e}");
+            }
+        }
         let _ = self.app.emit(EVENT_SUBTITLE_UPDATED, payload);
     }
     fn error(&self, payload: ErrorPayload) {
@@ -210,7 +227,10 @@ fn start_pipeline_locked(
 ) -> Result<(), String> {
     let kind = state.current_source_kind();
     let mut source = audio::create_source(kind);
-    let sink: Box<dyn EventSink + Send + 'static> = Box::new(TauriEventSink { app: app.clone() });
+    let sink: Box<dyn EventSink + Send + 'static> = Box::new(TauriEventSink {
+        app: app.clone(),
+        history: history_arc(state),
+    });
     let asr = Some((state.current_asr_locale(), state.current_asr_mode()));
     let engine = if state.translate_enabled() {
         state.current_translate_engine()
@@ -229,7 +249,10 @@ fn start_pipeline_locked(
     } else {
         (None, None)
     };
-    let translate_sink: Arc<dyn TranslateSink> = Arc::new(TauriTranslateSink { app: app.clone() });
+    let translate_sink: Arc<dyn TranslateSink> = Arc::new(TauriTranslateSink {
+        app: app.clone(),
+        history: history_arc(state),
+    });
     let translate_cfg_for_pipeline = translate_cfg.clone();
     let engine_factory = engine_factory
         .unwrap_or_else(|| Box::new(|_e, _s| Err(TranslateError::Cancelled)));
@@ -433,7 +456,10 @@ fn swap_translate_locked(
         engine,
         target_lang: state.current_target_lang(),
     };
-    let translate_sink: Arc<dyn TranslateSink> = Arc::new(TauriTranslateSink { app: app.clone() });
+    let translate_sink: Arc<dyn TranslateSink> = Arc::new(TauriTranslateSink {
+        app: app.clone(),
+        history: history_arc(state),
+    });
     let factory = if engine != EngineKind::Off {
         make_engine_factory_boxed(app, engine)?
     } else {
@@ -533,6 +559,62 @@ pub fn translation_status(app: AppHandle, state: State<'_, AppState>) -> serde_j
         "modelExists": model_path.exists(),
         "dispatcher": dispatcher_status,
     })
+}
+
+// ===== T05 历史 =====
+
+/// 历史库共享句柄（多 sink 克隆用；None = 降级无历史）
+fn history_arc(state: &AppState) -> Option<Arc<crate::history::HistoryDb>> {
+    state.history()
+}
+
+/// 历史面板数据（最近 limit 条 + 总数 + 库可用性）
+#[tauri::command]
+pub fn history_recent(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let Some(db) = state.history() else {
+        return Ok(serde_json::json!({
+            "available": false,
+            "entries": [],
+            "total": 0,
+        }));
+    };
+    let limit = limit.unwrap_or(200).clamp(1, 500);
+    let offset = offset.unwrap_or(0);
+    let entries = db
+        .recent(limit, offset)
+        .map_err(|e| format!("{}|{}", e.code(), e.user_hint()))?;
+    let total = db
+        .count()
+        .map_err(|e| format!("{}|{}", e.code(), e.user_hint()))?;
+    Ok(serde_json::json!({
+        "available": true,
+        "entries": entries,
+        "total": total,
+    }))
+}
+
+/// 导出全量历史为带时间戳 txt 内容（写盘走前端保存对话框，Rust 只产文本）
+#[tauri::command]
+pub fn history_export_txt(state: State<'_, AppState>) -> Result<String, String> {
+    let db = state
+        .history()
+        .ok_or("history-db|历史数据库不可用")?;
+    db.export_txt()
+        .map_err(|e| format!("{}|{}", e.code(), e.user_hint()))
+}
+
+/// 清空全部历史（前端二次确认后调用）
+#[tauri::command]
+pub fn history_clear(state: State<'_, AppState>) -> Result<(), String> {
+    let db = state
+        .history()
+        .ok_or("history-db|历史数据库不可用")?;
+    db.clear()
+        .map_err(|e| format!("{}|{}", e.code(), e.user_hint()))
 }
 
 #[cfg(test)]

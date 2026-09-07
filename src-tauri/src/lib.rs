@@ -4,10 +4,11 @@
 //! T02 音频捕获层（audio/：Process Tap 主链路 + mic + SCK 兜底占位 + rubato 重采样）。
 //! T02.5 系统 ASR 桥接（swift/ + asr/），T03 内置翻译（translate/）。
 
-// audio/asr/pipeline/events/translate 对外可见（tests/ 集成测试冒烟用）；commands/state 进程内使用
+// audio/asr/pipeline/events/translate/history 对外可见（tests/ 集成测试冒烟用）；commands/state 进程内使用
 pub mod asr;
 pub mod audio;
 pub mod events;
+pub mod history;
 pub mod pipeline;
 pub mod translate;
 mod commands;
@@ -65,9 +66,16 @@ pub fn run() {
             commands::set_target_lang,
             commands::probe_ollama,
             commands::translation_status,
+            commands::history_recent,
+            commands::history_export_txt,
+            commands::history_clear,
         ])
         .manage(state::AppState::new())
         .setup(move |app| {
+            // T05：setup 期注入历史库（app data dir 下 history.db；失败降级无历史）
+            if let Some(s) = app.try_state::<state::AppState>() {
+                *s.history.lock().unwrap_or_else(|e| e.into_inner()) = open_history(app);
+            }
             // 托盘菜单：显示/隐藏字幕、打开设置、退出
             let toggle = MenuItem::with_id(app, "toggle", "显示/隐藏字幕", true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "打开设置…", true, None::<&str>)?;
@@ -122,6 +130,27 @@ pub fn run() {
 fn tracing_setup() {
     // log crate facade → eprintln（release 静默；debug 走 stderr）
     // 后续任务换 tracing-subscriber 结构化日志
+}
+
+/// 历史库构造（T05）：app data dir 下 history.db，打开失败降级无历史
+/// （字幕流零影响，设置页面板如实提示）。
+fn open_history(app: &tauri::App) -> Option<std::sync::Arc<history::HistoryDb>> {
+    use tauri::Manager;
+    let path = app
+        .path()
+        .app_data_dir()
+        .ok()?
+        .join("history.db");
+    match history::db::HistoryDb::open(&path) {
+        Ok(db) => {
+            log::info!("history db ready: {}", path.display());
+            Some(std::sync::Arc::new(db))
+        }
+        Err(e) => {
+            log::warn!("history db unavailable (degraded): {e}");
+            None
+        }
+    }
 }
 
 /// 显隐悬浮窗（托盘菜单 / 左键托盘 / 全局快捷键共用）
