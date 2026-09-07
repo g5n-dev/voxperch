@@ -73,4 +73,46 @@ describe("session store", () => {
     expect(store.state).toBe("error");
     expect(store.lastError?.userHint).toContain("系统设置");
   });
+
+  // ===== T03.5：瞬时通告错误码分流（会话态不翻 error）=====
+
+  it("watchdog 自动恢复通告不翻 error 态", async () => {
+    const { useSessionStore } = await import("@/stores/session");
+    const store = useSessionStore();
+    store.setState("running");
+    store.onError({ code: "pipeline-watchdog-restart", userHint: "字幕管道已自动恢复" });
+    expect(store.state).toBe("running");
+    expect(store.lastError).toBeNull();
+    expect(store.transientNotice).toContain("自动恢复");
+    expect(store.recovering).toBe(true);
+  });
+
+  it("翻译降级/恢复通告不翻 error 态", async () => {
+    const { useSessionStore } = await import("@/stores/session");
+    const store = useSessionStore();
+    store.setState("running");
+    store.onError({ code: "translate-degraded", userHint: "翻译连续超时，仅显示原文" });
+    expect(store.state).toBe("running");
+    store.onError({ code: "translate-recovered", userHint: "翻译已恢复" });
+    expect(store.state).toBe("running");
+    expect(store.transientNotice).toBe("翻译已恢复");
+  });
+
+  it("error 态下收到恢复通告应回到 running", async () => {
+    const { useSessionStore } = await import("@/stores/session");
+    const store = useSessionStore();
+    store.onError({ code: "audio-tap-create-failed", userHint: "捕获失败" });
+    expect(store.state).toBe("error");
+    store.onError({ code: "translate-recovered", userHint: "翻译已恢复" });
+    expect(store.state).toBe("running");
+  });
+
+  it("watchdog 放弃重启仍是 error 态（真故障）", async () => {
+    const { useSessionStore } = await import("@/stores/session");
+    const store = useSessionStore();
+    store.setState("running");
+    store.onError({ code: "pipeline-watchdog-gave-up", userHint: "多次自动恢复失败，已停止" });
+    expect(store.state).toBe("error");
+    expect(store.lastError?.code).toBe("pipeline-watchdog-gave-up");
+  });
 });

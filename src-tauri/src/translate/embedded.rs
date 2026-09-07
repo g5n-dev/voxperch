@@ -85,6 +85,8 @@ pub struct EmbeddedTranslator {
     used: i32,
     /// 是否已喂入 system 头（首次/reset 后重装）
     system_fed: bool,
+    /// 当前会话的目标语言（T03.5：语言变更时 KV 失配检测）
+    session_lang: Option<String>,
     /// 最近 KEEP_TURNS 轮 (原文, 译文)（滑动重建时重放）
     history: Vec<(String, String)>,
     /// 解码复用（token piece → UTF-8 有状态解码）
@@ -129,6 +131,7 @@ impl EmbeddedTranslator {
             _backend: backend,
             used: 0,
             system_fed: false,
+            session_lang: None,
             history: Vec::new(),
             decoder: encoding_rs::UTF_8.new_decoder(),
             load_secs,
@@ -190,8 +193,20 @@ impl EmbeddedTranslator {
         Ok(())
     }
 
-    /// 确保当前目标语言下 system 头已入 KV（含历史轮）
+    /// 确保当前目标语言下 system 头已入 KV（含历史轮）。
+    /// T03.5：目标语言变更时 KV 里是旧语言的 system 头 + 旧语言译文历史——语义失配，
+    /// 清 KV 重开新语言会话（历史也清空：旧语言译文对新语言是污染）。
     fn ensure_head(&mut self, lang: &str) -> Result<(), TranslateError> {
+        if let Some(prev) = self.session_lang.as_ref() {
+            if prev != lang {
+                log::info!("target lang changed {prev} → {lang}: reset KV session");
+                self.ctx.clear_kv_cache();
+                self.used = 0;
+                self.system_fed = false;
+                self.history.clear();
+            }
+        }
+        self.session_lang = Some(lang.to_string());
         if self.system_fed {
             return Ok(());
         }

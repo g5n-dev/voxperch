@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from "vue";
+import { computed, onMounted, onUnmounted, watch } from "vue";
 
 import StatusIndicator from "@/components/StatusIndicator.vue";
 import { subscribeSubtitleStream } from "@/composables/useSubtitleStream";
@@ -11,6 +11,9 @@ const subtitles = useSubtitlesStore();
 const session = useSessionStore();
 
 let unlisteners: Awaited<ReturnType<typeof subscribeSubtitleStream>> = [];
+
+/** 瞬时提示自动消失计时器 */
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
 onMounted(async () => {
   // T02 起接真实事件流（audio-level 驱动波形；T02.5 起 subtitle-* 接管内容）
@@ -33,7 +36,22 @@ onMounted(async () => {
 
 onUnmounted(() => {
   for (const u of unlisteners) u();
+  if (noticeTimer) clearTimeout(noticeTimer);
 });
+
+/** 瞬时提示出现后 5s 自动消失（watchdog 恢复通告不应常驻） */
+function armNoticeAutoDismiss(): void {
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => session.dismissTransient(), 5000);
+}
+
+// transientNotice 变化即重新计时（watchdog 恢复通告 5s 自动消失）
+watch(
+  () => session.transientNotice,
+  (n) => {
+    if (n) armNoticeAutoDismiss();
+  },
+);
 
 /** 悬浮窗整体透明拖动区（data-tauri-drag-region），不拦截内容交互 */
 const dragRegionProps = {
@@ -42,16 +60,32 @@ const dragRegionProps = {
 
 /** 字幕字号（T05 接 settings.fontSize） */
 const fontSize = computed(() => `28px`);
+
+/** 会话态（E2E 定位锚点：idle/starting/running/error…） */
+const dataState = computed(() => session.state);
+
+/** 恢复中横幅（watchdog 自动重启后短暂显示） */
+const recovering = computed(() => session.recovering);
 </script>
 
 <template>
   <div
     v-bind="dragRegionProps"
     data-testid="overlay-root"
+    :data-state="dataState"
     class="flex h-screen w-screen cursor-default flex-col items-center justify-end px-6 pb-8"
     style="background: transparent"
   >
     <div class="subtitle-glass max-w-[80vw] px-6 py-4 shadow-2xl">
+      <!-- 自动恢复横幅（T03.5：watchdog 重启/翻译降级通告，非错误态） -->
+      <div
+        v-if="recovering"
+        data-testid="overlay-notice"
+        class="mb-2 rounded-md bg-amber-400/15 px-3 py-1 text-center text-xs text-amber-200/90"
+      >
+        {{ session.transientNotice }}
+      </div>
+
       <!-- 滚动区：最近 3 行 final（验收：滚动无闪烁） -->
       <transition-group
         name="line"

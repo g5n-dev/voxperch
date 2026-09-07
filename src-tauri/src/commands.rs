@@ -1,6 +1,7 @@
 //! #[tauri::command] 控制面（请求-响应）；数据推送一律走 events.rs 事件。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 
@@ -10,7 +11,9 @@ use crate::events::{
     EVENT_SUBTITLE_PARTIAL, EVENT_SUBTITLE_LINE, EVENT_SUBTITLE_UPDATED,
 };
 use crate::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
-use crate::pipeline::{EventSink, Pipeline, TranslateConfig};
+use crate::pipeline::{
+    EventSink, Pipeline, TranslateConfig, WATCHDOG_CHECK_INTERVAL, WATCHDOG_STALL_AFTER,
+};
 use crate::state::AppState;
 use crate::translate::embedded::{self, EmbeddedTranslator};
 use crate::translate::ollama::{self, OllamaTranslator};
@@ -165,17 +168,19 @@ impl TranslateSink for TauriTranslateSink {
     }
 }
 
-/// 引擎工厂类型（复杂签名收敛：embedded → EmbeddedTranslator::load 线程内执行）
-type EngineFactoryFn = Box<
-    dyn FnOnce(
-            EngineKind,
-            Arc<dyn TranslateSink>,
-        ) -> Result<TranslateDispatcher, TranslateError>
-        + Send,
->;
+fn audio_error_payload(e: &AudioError) -> ErrorPayload {
+    ErrorPayload {
+        code: e.code().to_string(),
+        user_hint: e.user_hint(),
+        detail: Some(e.to_string()),
+    }
+}
 
-/// 构建翻译引擎工厂（embedded：懒加载模型路径解析；ollama：直连客户端）
-fn make_engine_factory(app: &AppHandle, engine: EngineKind) -> Result<EngineFactoryFn, String> {
+/// 组装翻译引擎工厂（embedded / ollama；off 档调用方不应走到）
+fn make_engine_factory_boxed(
+    app: &AppHandle,
+    engine: EngineKind,
+) -> Result<crate::pipeline::backpressure::EngineFactory, String> {
     match engine {
         EngineKind::Embedded => {
             let resource_dir = app
@@ -198,33 +203,22 @@ fn make_engine_factory(app: &AppHandle, engine: EngineKind) -> Result<EngineFact
     }
 }
 
-fn audio_error_payload(e: &AudioError) -> ErrorPayload {
-    ErrorPayload {
-        code: e.code().to_string(),
-        user_hint: e.user_hint(),
-        detail: Some(e.to_string()),
-    }
-}
-
-/// 启动捕获（幂等：已运行直接返回 ok；T02.5 起含 ASR 管道，T03 起含翻译 dispatcher）
-#[tauri::command]
-pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if state.is_running() {
-        return Ok(());
-    }
+/// 供 start_capture 与 supervisor 共用的管道启动逻辑（Pipeline 生命周期管理在 AppState）
+fn start_pipeline_locked(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<(), String> {
     let kind = state.current_source_kind();
     let mut source = audio::create_source(kind);
     let sink: Box<dyn EventSink + Send + 'static> = Box::new(TauriEventSink { app: app.clone() });
-    // ASR 配置（T02.5）：locale + mode；授权由前端先行 request_speech_authorization
     let asr = Some((state.current_asr_locale(), state.current_asr_mode()));
-    // 翻译配置（T03）：off 档 None（模型不加载，ASR-only）
     let engine = if state.translate_enabled() {
         state.current_translate_engine()
     } else {
         EngineKind::Off
     };
     let (translate_cfg, engine_factory) = if engine != EngineKind::Off {
-        let factory = make_engine_factory(&app, engine)?;
+        let factory = make_engine_factory_boxed(app, engine)?;
         (
             Some(TranslateConfig {
                 engine,
@@ -266,7 +260,106 @@ pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     }
 }
 
-/// 停止捕获（幂等）
+/// supervisor 巡检（T03.5 watchdog，D8）：Running 态下心跳停滞超阈值且音频帧停滞
+/// 超阈值（真实停摆特征——静音场景 tap 仍持续供帧，不会误伤）→ 消耗重启预算后
+/// stop+start 重建管道（含识别器重启与 TCC 状态随 start_session 重查）；
+/// 预算耗尽则停管道置 error 态通知用户。
+/// 启动宽限：uptime < 20s 不判停（嵌入式模型冷加载可达 10s+）。
+fn watchdog_check(app: &AppHandle, state: &AppState) {
+    let mut slot = state.pipeline.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = slot.as_mut() else { return };
+    if !state.is_running() {
+        return;
+    }
+    let uptime = p.uptime();
+    if uptime < Duration::from_secs(20) {
+        return; // 启动宽限（模型冷加载/ASR 首会话）
+    }
+    let h = p.health();
+    let stalled = h.heartbeat_stalled(WATCHDOG_STALL_AFTER) && h.audio_stalled(WATCHDOG_STALL_AFTER);
+    if !stalled {
+        return;
+    }
+    log::warn!(
+        "watchdog: pipeline stalled (heartbeat {:?}, audio {:?}) — restarting",
+        h.last_heartbeat.map(|t| t.elapsed()),
+        h.last_audio.map(|t| t.elapsed())
+    );
+    if !p.consume_restart_budget() {
+        // 预算耗尽：停管道转 error（不再风暴重启）
+        p.stop();
+        state.set_running(false);
+        drop(slot);
+        log::error!("watchdog: restart budget exhausted, pipeline stopped");
+        let _ = app.emit(
+            EVENT_ERROR,
+            ErrorPayload {
+                code: "pipeline-watchdog-gave-up".into(),
+                user_hint: "字幕管道多次自动恢复失败，已停止。请重新开始捕获或重启应用".into(),
+                detail: None,
+            },
+        );
+        return;
+    }
+    p.stop();
+    state.set_running(false);
+    drop(slot);
+    match start_pipeline_locked(app, state) {
+        Ok(()) => {
+            let _ = app.emit(
+                EVENT_ERROR,
+                ErrorPayload {
+                    code: "pipeline-watchdog-restart".into(),
+                    user_hint: "字幕管道已自动恢复".into(),
+                    detail: None,
+                },
+            );
+        }
+        Err(e) => {
+            log::error!("watchdog restart failed: {e}");
+            let _ = app.emit(
+                EVENT_ERROR,
+                ErrorPayload {
+                    code: "pipeline-watchdog-restart-failed".into(),
+                    user_hint: "字幕管道自动恢复失败，已停止。请重新开始捕获".into(),
+                    detail: Some(e),
+                },
+            );
+        }
+    }
+}
+
+/// 启动捕获（幂等：已运行直接返回 ok；T02.5 起含 ASR 管道，T03 起含翻译 dispatcher；
+/// T03.5 起 supervisor 线程随首个管道启动，进程生命周期常驻）
+#[tauri::command]
+pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state.is_running() {
+        return Ok(());
+    }
+    ensure_supervisor_running(&app);
+    start_pipeline_locked(&app, &state)
+}
+
+/// supervisor 单例（幂等启动；watchdog_check 每 5s 巡检）
+static SUPERVISOR_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn ensure_supervisor_running(app: &AppHandle) {
+    if SUPERVISOR_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("ls-supervisor".into())
+        .spawn(move || loop {
+            std::thread::sleep(WATCHDOG_CHECK_INTERVAL);
+            let state: tauri::State<'_, AppState> = app.state();
+            watchdog_check(&app, &state);
+        })
+        .expect("spawn supervisor thread");
+}
+
+/// 停止捕获（幂等；watchdog 只在 Running 态动作，停止后 supervisor 巡检自然空转）
 #[tauri::command]
 pub fn stop_capture(state: State<'_, AppState>) -> Result<(), String> {
     let mut slot = state.pipeline.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -324,9 +417,36 @@ pub fn capture_status(state: State<'_, AppState>) -> serde_json::Value {
     })
 }
 
-// ===== T03 翻译控制 =====
+// ===== T03 翻译控制（T03.5 起运行态切换走原位 swap，不中断音频/ASR 流）=====
 
-/// 翻译开关（false = ASR-only：模型不加载/已加载则随管道停止释放）
+/// 运行中管道原位切换翻译链路；返回 true = 走了 swap 路径（false = 管道未运行）
+fn swap_translate_locked(
+    app: &AppHandle,
+    state: &AppState,
+    engine: EngineKind,
+) -> Result<bool, String> {
+    let mut slot = state.pipeline.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let cfg = TranslateConfig {
+        engine,
+        target_lang: state.current_target_lang(),
+    };
+    let translate_sink: Arc<dyn TranslateSink> = Arc::new(TauriTranslateSink { app: app.clone() });
+    let factory = if engine != EngineKind::Off {
+        make_engine_factory_boxed(app, engine)?
+    } else {
+        // off 档：swap_translate 内部直接停旧 + disable，无需工厂
+        Box::new(|_e, _s| Err(TranslateError::Cancelled))
+    };
+    p.swap_translate(cfg, translate_sink, factory)
+        .map_err(|e| e.to_string())?;
+    log::info!("translate swapped in-place: engine={}", engine.as_str());
+    Ok(true)
+}
+
+/// 翻译开关（false = ASR-only：模型卸载/不加载；T03.5 起运行态原位切换）
 #[tauri::command]
 pub fn set_translation_enabled(
     app: AppHandle,
@@ -334,15 +454,16 @@ pub fn set_translation_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     state.set_translate_enabled(enabled);
-    // 运行中热切换：重建管道（翻译链路随管道启停）
-    if state.is_running() {
-        stop_capture(state.clone())?;
-        start_capture(app, state)?;
-    }
+    let engine = if enabled {
+        state.current_translate_engine()
+    } else {
+        EngineKind::Off
+    };
+    swap_translate_locked(&app, &state, engine)?;
     Ok(())
 }
 
-/// 翻译引擎档位（embedded / ollama）；运行中热切换 = 销毁旧引擎 + 构建新引擎（≤10s）
+/// 翻译引擎档位（embedded / ollama）；运行态原位切换 = 停旧引擎线程 + 起新引擎（≤10s）
 #[tauri::command]
 pub fn set_translate_engine(
     app: AppHandle,
@@ -352,13 +473,13 @@ pub fn set_translate_engine(
     let e = EngineKind::parse(&engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     state.set_translate_engine(e);
     if state.is_running() && state.translate_enabled() {
-        stop_capture(state.clone())?;
-        start_capture(app, state)?;
+        swap_translate_locked(&app, &state, e)?;
     }
     Ok(())
 }
 
-/// 目标语言（zh/en/ja）；下一条字幕生效（引擎内新句即时应用）
+/// 目标语言（zh/en/ja）；T03.5 起运行态原位切换（换通道即可——新 dispatcher
+/// 全新 KV 会话，目标语言即时生效，无需动音频/ASR）
 #[tauri::command]
 pub fn set_target_lang(
     app: AppHandle,
@@ -368,11 +489,10 @@ pub fn set_target_lang(
     if !matches!(lang.as_str(), "zh" | "en" | "ja") {
         return Err(format!("unsupported target lang: {lang}"));
     }
-    state.set_target_lang(lang);
-    // 运行中热切换：重建管道（引擎会话随管道重建，语言即时生效）
-    if state.is_running() {
-        stop_capture(state.clone())?;
-        start_capture(app, state)?;
+    state.set_target_lang(lang.clone());
+    if state.is_running() && state.translate_enabled() {
+        let engine = state.current_translate_engine();
+        swap_translate_locked(&app, &state, engine)?;
     }
     Ok(())
 }

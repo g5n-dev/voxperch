@@ -1,7 +1,7 @@
 //! 管道编排（T02 范围：音频捕获 → 电平事件 → 下游采样流；
 //! T02.5 起 ASR 桥接管采样流：partial/final → subtitle 事件；
 //! T03 起翻译 dispatcher 接管 final：译文回填 subtitle-updated；
-//! T03.5 补 watchdog/自动恢复）。
+//! T03.5 补 watchdog 健康快照 / 翻译链路原位热切换）。
 
 pub mod backpressure;
 pub mod level;
@@ -20,7 +20,11 @@ use crate::events::{
 use crate::translate::{EngineKind, TranslationRequest};
 
 /// 心跳间隔（架构 D8：每 5s）
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// watchdog 判停阈值（D8：Running 态 15s 无心跳/音频停滞 → 自动重建）
+pub const WATCHDOG_STALL_AFTER: Duration = Duration::from_secs(15);
+/// supervisor 巡检间隔
+pub const WATCHDOG_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// partial 渲染节流（架构 R10-③：≥150ms 合并一次，避免逐 token 重排）
 const PARTIAL_THROTTLE: Duration = Duration::from_millis(150);
@@ -42,11 +46,95 @@ pub struct TranslateConfig {
     pub target_lang: String,
 }
 
+/// 管道健康快照（T03.5 watchdog 数据源；Default = 从未心跳/从未收帧）
+#[derive(Debug, Clone, Default)]
+pub struct Health {
+    pub running: bool,
+    /// 最后一次心跳时刻（None = 尚未产生心跳）
+    pub last_heartbeat: Option<Instant>,
+    /// 最后一次收到音频帧的时刻（None = 尚无音频）
+    pub last_audio: Option<Instant>,
+    /// 累计音频秒数（来源 level 检测器）
+    pub audio_seconds: f64,
+    /// 累计 final 行数（部分链路可用性证据）
+    pub final_count: u64,
+    /// 累计 partial 数
+    pub partial_count: u64,
+}
+
+impl Health {
+    /// watchdog 判停口径：心跳停滞超阈值（启动宽限由 supervisor 结合 uptime 判定）
+    pub fn heartbeat_stalled(&self, threshold: Duration) -> bool {
+        match self.last_heartbeat {
+            Some(t) => t.elapsed() > threshold,
+            None => false,
+        }
+    }
+
+    /// 音频帧停滞（None = 尚无音频，不判停——静音场景 tap 持续供帧不受影响）
+    pub fn audio_stalled(&self, threshold: Duration) -> bool {
+        match self.last_audio {
+            Some(t) => t.elapsed() > threshold,
+            None => false,
+        }
+    }
+}
+
+/// 管道线程写 / watchdog 读的健康槽（松耦合：线程只更新数值，判停逻辑在 supervisor）
+#[derive(Default)]
+pub struct HealthSlot {
+    pub inner: Mutex<Health>,
+}
+
 fn asr_error_payload(e: &AsrError) -> ErrorPayload {
     ErrorPayload {
         code: e.code().to_string(),
         user_hint: e.user_hint(),
         detail: Some(e.to_string()),
+    }
+}
+
+/// 翻译入队端口（T03.5）：AsrEventSink 与管道共享。
+/// 可换通道——swap_translate 时旧通道 replace 为新 dispatcher 入口，
+/// 音频/ASR 流不中断，切换期间 final 原文照常上屏（译文丢一句可接受）。
+#[derive(Clone)]
+pub struct TranslateFeeder {
+    tx: Option<mpsc::Sender<TranslationRequest>>,
+    target_lang: String,
+}
+
+impl TranslateFeeder {
+    pub fn new(tx: mpsc::Sender<TranslationRequest>, target_lang: String) -> Self {
+        Self { tx: Some(tx), target_lang }
+    }
+
+    /// 无通道构造（ASR-only：final 只上原文不送翻译）
+    pub fn disabled(target_lang: String) -> Self {
+        Self { tx: None, target_lang }
+    }
+
+    /// 停止送翻译（ASR-only 切换：后续 final 只上原文）
+    pub fn disable(&mut self) {
+        self.tx = None;
+    }
+
+    /// 换新 dispatcher 入口（引擎/语言切换）
+    pub fn swap(&mut self, tx: mpsc::Sender<TranslationRequest>, target_lang: String) {
+        self.tx = Some(tx);
+        self.target_lang = target_lang;
+    }
+
+    /// 当前目标语言（embed 延迟克隆）
+    pub fn send(&self, line_id: &str, text: &str) {
+        if let Some(tx) = self.tx.as_ref() {
+            if !text.trim().is_empty() {
+                let _ = tx.send(TranslationRequest {
+                    line_id: line_id.to_string(),
+                    text: text.to_string(),
+                    target_lang: self.target_lang.clone(),
+                });
+            }
+        }
     }
 }
 
@@ -57,8 +145,10 @@ struct AsrEventSink {
     last_partial: Mutex<Instant>,
     /// 上次 partial 文本（去重）
     last_partial_text: Mutex<String>,
-    /// 翻译入队（T03：final → 翻译 dispatcher；None = ASR-only）
-    translate: Option<(mpsc::Sender<TranslationRequest>, String)>,
+    /// 健康快照（final/partial 计数）
+    health: std::sync::Arc<HealthSlot>,
+    /// 翻译入队（T03.5：与 Pipeline 共享的可换通道端口；无通道 = ASR-only）
+    translate: std::sync::Arc<Mutex<TranslateFeeder>>,
 }
 
 impl AsrSink for AsrEventSink {
@@ -80,6 +170,8 @@ impl AsrSink for AsrEventSink {
         self.sink.subtitle_partial(SubtitlePartialPayload {
             text: text.to_string(),
         });
+        let mut h = self.health.inner.lock().unwrap_or_else(|e| e.into_inner());
+        h.partial_count += 1;
     }
 
     fn final_result(&self, text: &str) {
@@ -91,17 +183,15 @@ impl AsrSink for AsrEventSink {
             source_text: text.to_string(),
             translated_text: None,
         });
-        // T03：final 送翻译（off 档时 translate=None 短路）
-        if let Some((tx, lang)) = self.translate.as_ref() {
-            if !text.trim().is_empty() {
-                let _ = tx.send(TranslationRequest {
-                    line_id: id,
-                    text: text.to_string(),
-                    target_lang: lang.clone(),
-                });
-            }
+        {
+            let mut h = self.health.inner.lock().unwrap_or_else(|e| e.into_inner());
+            h.final_count += 1;
         }
-    }
+        // T03.5：final 送翻译（feeder 无通道时短路 = ASR-only）
+        self.translate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(&id, text);    }
 
     fn asr_error(&self, err: &AsrError) {
         log::error!("asr error: {err}");
@@ -120,9 +210,15 @@ pub struct Pipeline {
     asr_worker: Option<thread::JoinHandle<()>>,
     /// 翻译 dispatcher（T03；stop 时先停——内部线程链随通道断流退出）
     translate: Option<backpressure::TranslateDispatcher>,
+    /// 翻译入队端口（与 ASR sink 共享；swap/disable 原位生效，T03.5）
+    pub feeder: std::sync::Arc<Mutex<TranslateFeeder>>,
     /// 管道线程 JoinHandle（stop 后短暂等待回收）
     worker: Option<thread::JoinHandle<()>>,
+    /// 健康快照槽（管道线程写 / supervisor 读）
+    health: std::sync::Arc<HealthSlot>,
     started_at: Instant,
+    /// watchdog 自动重启预算（防失败-重启风暴；耗尽后停管道转 error）
+    restart_budget: u32,
 }
 
 impl Pipeline {
@@ -137,6 +233,20 @@ impl Pipeline {
         translate_sink: std::sync::Arc<dyn backpressure::TranslateSink>,
         engine_factory: backpressure::EngineFactory,
     ) -> Result<Self, AudioError> {
+        Self::start_with_budget(source, sink, asr, translate, translate_sink, engine_factory, 3)
+    }
+
+    /// start 完整形态（supervisor 自动恢复每次重启消耗一档预算）
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_budget(
+        source: &mut dyn AudioSource,
+        sink: Box<dyn EventSink>,
+        asr: Option<(String, AsrMode)>,
+        translate: Option<TranslateConfig>,
+        translate_sink: std::sync::Arc<dyn backpressure::TranslateSink>,
+        engine_factory: backpressure::EngineFactory,
+        restart_budget: u32,
+    ) -> Result<Self, AudioError> {
         let kind = source.kind();
         let capture = source.start()?;
         let samples = capture.samples;
@@ -144,6 +254,7 @@ impl Pipeline {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // 下游事件汇共享给两个线程（电平/心跳线程 + ASR 消费线程）
         let sink = std::sync::Arc::from(sink);
+        let health = std::sync::Arc::new(HealthSlot::default());
 
         // 翻译 dispatcher（T03）：embedded / ollama 档启动（off 档 None——final 短路不送翻译）
         let (translate_tx, translate_dispatcher) = match &translate {
@@ -157,6 +268,17 @@ impl Pipeline {
             _ => (None, None),
         };
 
+        // 翻译入队端口（T03.5）：ASR sink 与 Pipeline 共享同一实例，
+        // swap_translate/disable_translate 原位换通道，音频/ASR 流不中断
+        let feeder = std::sync::Arc::new(Mutex::new(match (&translate, translate_tx.as_ref()) {
+            (Some(cfg), Some(tx)) if cfg.engine != EngineKind::Off => {
+                TranslateFeeder::new(tx.clone(), cfg.target_lang.clone())
+            }
+            _ => TranslateFeeder::disabled(
+                translate.as_ref().map(|c| c.target_lang.clone()).unwrap_or_default(),
+            ),
+        }));
+
         // ASR 消费线程（T02.5）：16k mono 流 → Speech 桥 → partial/final 事件
         let (sample_tx, asr_worker) = if let Some((locale, mode)) = asr {
             let (tx, rx) = mpsc::channel::<Vec<f32>>();
@@ -165,12 +287,8 @@ impl Pipeline {
                 sink: std::sync::Arc::clone(&sink),
                 last_partial: Mutex::new(Instant::now() - PARTIAL_THROTTLE),
                 last_partial_text: Mutex::new(String::new()),
-                translate: translate_tx.map(|tx| {
-                    (
-                        tx,
-                        translate.as_ref().map(|c| c.target_lang.clone()).unwrap_or_default(),
-                    )
-                }),
+                health: std::sync::Arc::clone(&health),
+                translate: std::sync::Arc::clone(&feeder),
             });
             let worker = thread::Builder::new()
                 .name("ls-asr".into())
@@ -184,10 +302,11 @@ impl Pipeline {
         // 电平/心跳线程：消费捕获流并转发给 ASR（sample_tx）
         let thread_stop = std::sync::Arc::clone(&stop);
         let thread_tx = sample_tx.clone();
+        let health_for_thread = std::sync::Arc::clone(&health);
         let worker = thread::Builder::new()
             .name("ls-pipeline".into())
             .spawn(move || {
-                run_pipeline(kind, samples, sink, thread_tx, thread_stop)
+                run_pipeline(kind, samples, sink, thread_tx, thread_stop, health_for_thread)
             })
             .map_err(|e| AudioError::DeviceStart(format!("spawn pipeline thread: {e}")))?;
 
@@ -197,9 +316,49 @@ impl Pipeline {
             sample_tx,
             asr_worker,
             translate: translate_dispatcher,
+            feeder,
             worker: Some(worker),
+            health,
             started_at: Instant::now(),
+            restart_budget,
         })
+    }
+
+    /// 翻译链路原位热切换（T03.5）：起新 dispatcher → feeder 换通道（释放旧 sender）→
+    /// 停旧 dispatcher。音频/ASR 流不中断；切换瞬间在途 final 只上原文（可接受，D6 同口径）。
+    /// 新引擎启动失败时返回 Err 且不动旧链路（调用方决定是否回滚 ASR-only）。
+    pub fn swap_translate(
+        &mut self,
+        cfg: TranslateConfig,
+        translate_sink: std::sync::Arc<dyn backpressure::TranslateSink>,
+        engine_factory: backpressure::EngineFactory,
+    ) -> Result<(), crate::translate::TranslateError> {
+        // off 档：feeder 释放通道 → 停旧 dispatcher（模型卸载）
+        if cfg.engine == EngineKind::Off {
+            self.feeder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disable();
+            if let Some(mut old) = self.translate.take() {
+                old.stop();
+            }
+            return Ok(());
+        }
+        // 先起新 dispatcher（失败不影响旧链路）
+        let new_d = (engine_factory)(cfg.engine, translate_sink)?;
+        let new_tx = new_d.new_feeder();
+        // feeder 先换通道：① 新 final 立即走新引擎；② 释放旧通道 sender，
+        //    否则下面 old.stop() 的 join 会等 sender 永远卡死
+        self.feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .swap(new_tx, cfg.target_lang);
+        // 旧 dispatcher 停止（排空在途；旧引擎线程退出释放权重）
+        if let Some(mut old) = self.translate.take() {
+            old.stop();
+        }
+        self.translate = Some(new_d);
+        Ok(())
     }
 
     /// 请求停止（幂等；drop 时自动调用）
@@ -208,6 +367,12 @@ impl Pipeline {
             .store(true, std::sync::atomic::Ordering::Release);
         // 关闭采样转发端，让 ASR 侧（T02.5 起）也收到流结束
         self.sample_tx.take();
+        // 释放 feeder 通道持有（T03.5：Pipeline 自身也持有一份 Sender clone，
+        // 不释放会让 dispatcher 的 scheduler 等不到断流而 join 卡死）
+        self.feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disable();
         // 先停翻译（final 生产线程已停，排空在途句后线程链退出、权重释放）
         if let Some(mut t) = self.translate.take() {
             t.stop();
@@ -229,6 +394,24 @@ impl Pipeline {
         !self.stop.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// 健康快照（watchdog 巡检数据源）
+    pub fn health(&self) -> Health {
+        self.health
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 消耗一次重启预算；返回 false = 预算已耗尽（应停管道转 error 而不是继续重启）
+    pub fn consume_restart_budget(&mut self) -> bool {
+        if self.restart_budget == 0 {
+            return false;
+        }
+        self.restart_budget -= 1;
+        true
+    }
+
     /// 翻译链路状态（translation_status 命令数据源；ASR-only 返回 None）
     pub fn translate_status(&self) -> Option<serde_json::Value> {
         self.translate.as_ref().map(|d| d.status_json())
@@ -248,6 +431,7 @@ fn run_pipeline(
     sink: std::sync::Arc<dyn EventSink>,
     sample_tx: Option<mpsc::Sender<Vec<f32>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    health: std::sync::Arc<HealthSlot>,
 ) {
     let kind_label = match kind {
         SourceKind::System => "system",
@@ -263,9 +447,24 @@ fn run_pipeline(
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
+        // T03.5 修复：心跳统一节奏——不再只在空转分支发射（旧实现持续有声时
+        // 永无心跳事件，watchdog 会误判停摆而盲目重启）
+        if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
+            sink.heartbeat(HeartbeatPayload {
+                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                audio_seconds: level.audio_seconds(),
+            });
+            last_heartbeat = Instant::now();
+        }
         match samples.try_recv() {
             Ok(chunk) => {
                 total_frames += chunk.len() as u64;
+                {
+                    // 音频到达：更新健康快照（watchdog 帧停滞判据）
+                    let mut h = health.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    h.last_audio = Some(Instant::now());
+                    h.audio_seconds = level.audio_seconds();
+                }
                 if let Some(lvl) = level.push(&chunk, TARGET_RATE) {
                     sink.audio_level(AudioLevelPayload { level: lvl });
                 }
@@ -275,14 +474,7 @@ fn run_pipeline(
                 }
             }
             Err(TryRecvError::Empty) => {
-                // 无数据：检查心跳节奏后小睡，避免空转
-                if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-                    sink.heartbeat(HeartbeatPayload {
-                        ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                        audio_seconds: level.audio_seconds(),
-                    });
-                    last_heartbeat = Instant::now();
-                }
+                // 无数据：小睡避免空转
                 thread::sleep(Duration::from_millis(20));
             }
             Err(TryRecvError::Disconnected) => {
@@ -299,6 +491,10 @@ fn run_pipeline(
             );
             last_log = Instant::now();
         }
+    }
+    {
+        let mut h = health.inner.lock().unwrap_or_else(|e| e.into_inner());
+        h.running = false;
     }
     log::info!(
         "pipeline exit: source={kind_label} frames={total_frames} (~{:.1}s)",
@@ -558,5 +754,356 @@ mod tests {
         fn subtitle_updated(&self, _p: crate::events::SubtitleUpdatedPayload) {}
         fn error(&self, _p: ErrorPayload) {}
         fn dropped(&self, _line_id: &str, _reason: &str) {}
+    }
+
+    // ===== T03.5 新增：watchdog / swap 热切换 =====
+
+    /// 持续供帧源：secs 秒内每 50ms 供一块非零音频（验证有声流下心跳不消失）
+    struct LongSource {
+        secs: u64,
+    }
+
+    impl AudioSource for LongSource {
+        fn kind(&self) -> SourceKind {
+            SourceKind::System
+        }
+        fn start(&mut self) -> Result<Capture, AudioError> {
+            let secs = self.secs;
+            let (tx, rx) = mpsc::channel::<Vec<f32>>();
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(secs);
+                while Instant::now() < deadline {
+                    let chunk: Vec<f32> = vec![0.3; TARGET_RATE / 20];
+                    if tx.send(chunk).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(45));
+                }
+                // tx drop → 断流
+            });
+            Ok(Capture {
+                handle: CaptureHandle::new(StdArc::new(AtomicBool::new(false)), || {}),
+                samples: rx,
+            })
+        }
+    }
+
+    #[test]
+    fn heartbeat_during_active_stream() {
+        // T03.5 修复验证：持续有声时心跳也必须照常发射（旧实现心跳在
+        // 空转分支，有声流永不心跳 → watchdog 误判停摆）
+        let sink = StdArc::new(CountingSink {
+            levels: AtomicUsize::new(0),
+            beats: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+            partials: AtomicUsize::new(0),
+            lines: AtomicUsize::new(0),
+            last_level: std::sync::Mutex::new(Vec::new()),
+        });
+        let s2 = StdArc::clone(&sink);
+        struct S(StdArc<CountingSink>);
+        impl EventSink for S {
+            fn audio_level(&self, p: AudioLevelPayload) {
+                self.0.audio_level(p)
+            }
+            fn heartbeat(&self, _p: HeartbeatPayload) {
+                self.0.beats.fetch_add(1, Ordering::Relaxed);
+            }
+            fn subtitle_partial(&self, _p: SubtitlePartialPayload) {
+                self.0.partials.fetch_add(1, Ordering::Relaxed);
+            }
+            fn subtitle_line(&self, _p: SubtitleLinePayload) {
+                self.0.lines.fetch_add(1, Ordering::Relaxed);
+            }
+            fn error(&self, _p: ErrorPayload) {
+                self.0.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut source = LongSource { secs: 12 };
+        let noop_translate_sink: StdArc<dyn backpressure::TranslateSink> =
+            StdArc::new(NoopTranslateSink);
+        let noop_factory: backpressure::EngineFactory = Box::new(|_e, _s| {
+            Err(crate::translate::TranslateError::Cancelled)
+        });
+        let mut pipeline = Pipeline::start(
+            &mut source,
+            Box::new(S(s2)),
+            None,
+            None,
+            noop_translate_sink,
+            noop_factory,
+        )
+        .expect("pipeline start");
+        // 12s：至少应积累 2 个心跳（5s 间隔）
+        thread::sleep(Duration::from_secs(12));
+        pipeline.stop();
+        let beats = sink.beats.load(Ordering::Relaxed);
+        assert!(beats >= 2, "有声流下心跳不应消失：{beats} beats / 12s");
+    }
+
+    #[test]
+    fn health_stall_predicates() {
+        // 谓词语义：None = 从未发生，不判停（交给启动宽限）；Some 且超阈值 = 停滞
+        let h = Health::default();
+        assert!(!h.heartbeat_stalled(Duration::from_secs(15)));
+        assert!(!h.audio_stalled(Duration::from_secs(15)));
+
+        let ago = Instant::now() - Duration::from_secs(16);
+        let h = Health {
+            last_heartbeat: Some(ago),
+            last_audio: Some(ago),
+            ..Default::default()
+        };
+        assert!(h.heartbeat_stalled(Duration::from_secs(15)));
+        assert!(h.audio_stalled(Duration::from_secs(15)));
+
+        // 心跳停但音频仍在 → 音频谓词为 false（双停摆不满足，watchdog 不重启）
+        let h = Health {
+            last_heartbeat: Some(ago),
+            last_audio: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(h.heartbeat_stalled(Duration::from_secs(15)), "心跳谓词独立判定");
+        assert!(!h.audio_stalled(Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn pipeline_updates_health_on_audio() {
+        let sink = StdArc::new(CountingSink {
+            levels: AtomicUsize::new(0),
+            beats: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+            partials: AtomicUsize::new(0),
+            lines: AtomicUsize::new(0),
+            last_level: std::sync::Mutex::new(Vec::new()),
+        });
+        let s2 = StdArc::clone(&sink);
+        struct S(StdArc<CountingSink>);
+        impl EventSink for S {
+            fn audio_level(&self, p: AudioLevelPayload) {
+                self.0.audio_level(p)
+            }
+            fn heartbeat(&self, _p: HeartbeatPayload) {
+                self.0.beats.fetch_add(1, Ordering::Relaxed);
+            }
+            fn subtitle_partial(&self, _p: SubtitlePartialPayload) {
+                self.0.partials.fetch_add(1, Ordering::Relaxed);
+            }
+            fn subtitle_line(&self, _p: SubtitleLinePayload) {
+                self.0.lines.fetch_add(1, Ordering::Relaxed);
+            }
+            fn error(&self, _p: ErrorPayload) {
+                self.0.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut source = FakeSource { loud: true };
+        let noop_translate_sink: StdArc<dyn backpressure::TranslateSink> =
+            StdArc::new(NoopTranslateSink);
+        let noop_factory: backpressure::EngineFactory = Box::new(|_e, _s| {
+            Err(crate::translate::TranslateError::Cancelled)
+        });
+        let mut pipeline = Pipeline::start(
+            &mut source,
+            Box::new(S(s2)),
+            None,
+            None,
+            noop_translate_sink,
+            noop_factory,
+        )
+        .expect("pipeline start");
+        // 等音频到达（FakeSource 立刻开始供帧）
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if pipeline.health().last_audio.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            pipeline.health().last_audio.is_some(),
+            "音频到达后应更新 health.last_audio"
+        );
+        assert!(pipeline.health().audio_seconds > 0.0);
+        pipeline.stop();
+        // 停止后 running=false
+        let h = pipeline.health();
+        assert!(!h.running, "stop 后 health.running 应置 false");
+    }
+
+    /// 翻译回填收集 sink（swap 测试用）
+    struct CollectTranslateSink {
+        updated: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl backpressure::TranslateSink for CollectTranslateSink {
+        fn subtitle_updated(&self, p: crate::events::SubtitleUpdatedPayload) {
+            self.updated.lock().unwrap().push(format!("{}:{}", p.id, p.translated_text));
+        }
+        fn error(&self, _p: ErrorPayload) {}
+        fn dropped(&self, _id: &str, _reason: &str) {}
+    }
+
+    fn echo_factory() -> backpressure::EngineFactory {
+        // 真实 dispatcher + echo 引擎（验证换通道机制，不依赖 ASR/模型）
+        Box::new(|_kind, sink| {
+            Ok(backpressure::TranslateDispatcher::start(
+                EngineKind::Embedded,
+                sink,
+                || {
+                    Ok(crate::translate::tests_support::EchoTranslator {
+                        calls: StdArc::new(AtomicUsize::new(0)),
+                        delay: Duration::from_millis(5),
+                    })
+                },
+            ))
+        })
+    }
+
+    #[test]
+    fn swap_translate_keeps_pipeline_alive() {
+        // T03.5：翻译链路原位切换（换引擎 / off），音频/ASR 流不中断
+        let concrete = StdArc::new(CollectTranslateSink {
+            updated: std::sync::Mutex::new(vec![]),
+        });
+        let translate_sink: StdArc<dyn backpressure::TranslateSink> = concrete.clone();
+        let mut source = LongSource { secs: 20 };
+        let counting = StdArc::new(CountingSink {
+            levels: AtomicUsize::new(0),
+            beats: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+            partials: AtomicUsize::new(0),
+            lines: AtomicUsize::new(0),
+            last_level: std::sync::Mutex::new(Vec::new()),
+        });
+        let c2 = StdArc::clone(&counting);
+        struct S(StdArc<CountingSink>);
+        impl EventSink for S {
+            fn audio_level(&self, p: AudioLevelPayload) {
+                self.0.audio_level(p)
+            }
+            fn heartbeat(&self, _p: HeartbeatPayload) {
+                self.0.beats.fetch_add(1, Ordering::Relaxed);
+            }
+            fn subtitle_partial(&self, _p: SubtitlePartialPayload) {
+                self.0.partials.fetch_add(1, Ordering::Relaxed);
+            }
+            fn subtitle_line(&self, _p: SubtitleLinePayload) {
+                self.0.lines.fetch_add(1, Ordering::Relaxed);
+            }
+            fn error(&self, _p: ErrorPayload) {
+                self.0.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut pipeline = Pipeline::start(
+            &mut source,
+            Box::new(S(c2)),
+            None,
+            Some(TranslateConfig {
+                engine: EngineKind::Embedded,
+                target_lang: "zh".into(),
+            }),
+            StdArc::clone(&translate_sink),
+            echo_factory(),
+        )
+        .expect("pipeline start");
+
+        let count = || concrete.updated.lock().unwrap().len();
+
+        // 第一代 dispatcher：feeder 送句 → 回填
+        {
+            let feeder = pipeline.feeder.lock().unwrap();
+            feeder.send("l1", "hello one");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count() < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(count(), 1, "第一代引擎应回填 1 句");
+
+        // swap 到新引擎（模拟语言/引擎切换）：管道仍 running，新通道接续回填
+        pipeline
+            .swap_translate(
+                TranslateConfig {
+                    engine: EngineKind::Embedded,
+                    target_lang: "en".into(),
+                },
+                StdArc::clone(&translate_sink),
+                echo_factory(),
+            )
+            .expect("swap");
+        assert!(pipeline.is_running(), "swap 后管道应仍在运行");
+        {
+            let feeder = pipeline.feeder.lock().unwrap();
+            feeder.send("l2", "hello two");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(count(), 2, "swap 后新引擎应接续回填");
+
+        // swap off（ASR-only）：feeder 短路，送句无回填无 panic
+        pipeline
+            .swap_translate(
+                TranslateConfig {
+                    engine: EngineKind::Off,
+                    target_lang: "en".into(),
+                },
+                StdArc::clone(&translate_sink),
+                Box::new(|_e, _s| Err(crate::translate::TranslateError::Cancelled)),
+            )
+            .expect("swap off");
+        assert!(pipeline.is_running());
+        {
+            let feeder = pipeline.feeder.lock().unwrap();
+            feeder.send("l3", "hello three");
+        }
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(count(), 2, "off 档后不应有新回填");
+
+        // 音频流仍在（swap 全程未断）：levels 持续增长
+        let levels_before = counting.levels.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            counting.levels.load(Ordering::Relaxed) > levels_before,
+            "swap 全程音频电平事件不应中断"
+        );
+
+        pipeline.stop();
+    }
+
+    #[test]
+    fn restart_budget_semantics() {
+        // 预算耗尽后 consume 返回 false（watchdog 停止风暴重启）
+        let translate_sink: StdArc<dyn backpressure::TranslateSink> =
+            StdArc::new(NoopTranslateSink);
+        let mut source = FakeSource { loud: false };
+        let noop_factory: backpressure::EngineFactory = Box::new(|_e, _s| {
+            Err(crate::translate::TranslateError::Cancelled)
+        });
+        let mut pipeline = Pipeline::start_with_budget(
+            &mut source,
+            Box::new(NoopEventSink),
+            None,
+            None,
+            translate_sink,
+            noop_factory,
+            2,
+        )
+        .expect("pipeline start");
+        assert!(pipeline.consume_restart_budget());
+        assert!(pipeline.consume_restart_budget());
+        assert!(!pipeline.consume_restart_budget(), "预算耗尽应返回 false");
+        pipeline.stop();
+    }
+
+    /// 最小 EventSink（无断言，仅填充）
+    struct NoopEventSink;
+    impl EventSink for NoopEventSink {
+        fn audio_level(&self, _p: AudioLevelPayload) {}
+        fn heartbeat(&self, _p: HeartbeatPayload) {}
+        fn subtitle_partial(&self, _p: SubtitlePartialPayload) {}
+        fn subtitle_line(&self, _p: SubtitleLinePayload) {}
+        fn error(&self, _p: ErrorPayload) {}
     }
 }

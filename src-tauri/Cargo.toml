@@ -31,6 +31,9 @@ rubato = "0.16"
 llama-cpp-2 = { version = "0.1.156", features = ["metal"] }
 encoding_rs = "0.8"
 
+# T03.5 压测切片退出路径：llama.cpp 0.1.156 Metal 静态析构 abort 需 _exit 裸退出
+libc = "0.2"
+
 [profile.dev]
 incremental = true
 
