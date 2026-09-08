@@ -65,6 +65,8 @@ pub fn run() {
             commands::set_translate_engine,
             commands::set_target_lang,
             commands::probe_ollama,
+            commands::cloud_config,
+            commands::probe_cloud,
             commands::translation_status,
             commands::whisper_model_status,
             commands::whisper_model_download,

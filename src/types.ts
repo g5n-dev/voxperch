@@ -10,8 +10,8 @@ export type AudioSourceKind = "system" | "mic";
 /** 识别模式档位（architecture 1.3）：system-auto 默认 / system-ondevice 仅本机+语言校验 / whisper（M2） */
 export type AsrMode = "system-auto" | "system-ondevice" | "whisper";
 
-/** 翻译引擎档位（v0.3）：embedded 默认内置 1.5b / ollama 增强档 / off 关闭（ASR-only） */
-export type TranslateEngine = "off" | "embedded" | "ollama";
+/** 翻译引擎档位（v0.3）：embedded 默认内置 1.5b / ollama 增强档 / cloud 云翻译（P2 显式开关，仅发文本）/ off 关闭（ASR-only） */
+export type TranslateEngine = "off" | "embedded" | "ollama" | "cloud";
 
 /** 目标语言 */
 export type TargetLang = "zh" | "en" | "ja";

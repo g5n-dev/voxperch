@@ -1,8 +1,10 @@
 //! 翻译层（T03）：Translator trait + 引擎档位路由（v0.3）。
 //!
 //! 档位：embedded（默认，llama.cpp 进程内）/ ollama（增强档，探测到已运行才可切）/
+//! cloud（P2 显式开关，T05 遗留补全：HTTPS-only、仅发文本、运行时门控）/
 //! off（ASR-only 短路，模型不加载内存归零）。档位切换 = 销毁旧引擎 + 按需构建新引擎（≤10s）。
 
+pub mod cloud;
 pub mod embedded;
 pub mod ollama;
 
@@ -20,6 +22,9 @@ pub enum TranslateError {
     /// Ollama 增强档不可用（未运行/模型未拉取/请求失败）
     #[error("Ollama 不可用: {0}")]
     OllamaUnavailable(String),
+    /// 云翻译不可用（P2 档：未配置/网络失败/响应解析失败）
+    #[error("云翻译不可用: {0}")]
+    CloudUnavailable(String),
     /// 队列已满背压丢弃（D4：标记"未译"，非致命）
     #[error("翻译队列已满，跳过本句")]
     QueueOverflow,
@@ -38,6 +43,7 @@ impl TranslateError {
             Self::EmbeddedInit(_) => "translate-embedded-init",
             Self::Inference(_) => "translate-inference",
             Self::OllamaUnavailable(_) => "translate-ollama-unavailable",
+            Self::CloudUnavailable(_) => "translate-cloud-unavailable",
             Self::QueueOverflow => "translate-queue-overflow",
             Self::Cancelled => "translate-cancelled",
             Self::Timeout => "translate-timeout",
@@ -50,6 +56,7 @@ impl TranslateError {
             Self::EmbeddedInit(_) => "内置翻译模型加载失败，已切换为仅显示原文".into(),
             Self::Inference(_) => "本句翻译失败，仅显示原文".into(),
             Self::OllamaUnavailable(d) => format!("Ollama 增强档不可用：{d}"),
+            Self::CloudUnavailable(d) => format!("云翻译失败：{d}，已仅显示原文"),
             Self::QueueOverflow => "翻译排队已满，本句仅显示原文".into(),
             Self::Cancelled => "翻译已取消".into(),
             Self::Timeout => "翻译超时，本句仅显示原文".into(),
@@ -83,6 +90,8 @@ pub enum EngineKind {
     Embedded,
     /// Ollama qwen2.5:3b（增强档，探测到已运行才可切）
     Ollama,
+    /// 云翻译（P2 显式开关：默认关闭 + 二次确认 + 仅发文本；HTTPS-only）
+    Cloud,
 }
 
 impl EngineKind {
@@ -91,6 +100,7 @@ impl EngineKind {
             "off" => Some(Self::Off),
             "embedded" => Some(Self::Embedded),
             "ollama" => Some(Self::Ollama),
+            "cloud" => Some(Self::Cloud),
             _ => None,
         }
     }
@@ -100,6 +110,16 @@ impl EngineKind {
             Self::Off => "off",
             Self::Embedded => "embedded",
             Self::Ollama => "ollama",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    /// 单句翻译超时（D6 per-engine：云档网络往返放宽到 5.5s；本地档维持 2.5s。
+    /// 云档需宽于 curl --max-time 5s，让子进程先自然退出占优）
+    pub fn timeout(&self) -> std::time::Duration {
+        match self {
+            Self::Cloud => std::time::Duration::from_millis(5500),
+            _ => crate::pipeline::backpressure::TRANSLATE_TIMEOUT,
         }
     }
 }
@@ -134,7 +154,12 @@ mod tests {
 
     #[test]
     fn engine_kind_roundtrip() {
-        for k in [EngineKind::Off, EngineKind::Embedded, EngineKind::Ollama] {
+        for k in [
+            EngineKind::Off,
+            EngineKind::Embedded,
+            EngineKind::Ollama,
+            EngineKind::Cloud,
+        ] {
             assert_eq!(EngineKind::parse(k.as_str()), Some(k));
         }
         assert_eq!(EngineKind::parse("bogus"), None);
@@ -147,5 +172,8 @@ mod tests {
         assert!(e.user_hint().contains("超时"));
         let e = TranslateError::QueueOverflow;
         assert_eq!(e.code(), "translate-queue-overflow");
+        let e = TranslateError::CloudUnavailable("401".into());
+        assert_eq!(e.code(), "translate-cloud-unavailable");
+        assert!(e.user_hint().contains("云翻译失败"));
     }
 }

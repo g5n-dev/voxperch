@@ -21,10 +21,12 @@ pub struct AppState {
     pub asr_mode: Mutex<AsrMode>,
     /// 翻译开关（T03：false = ASR-only，模型不加载）
     pub translate_enabled: Mutex<bool>,
-    /// 翻译引擎档位（T03：embedded 默认 / ollama 增强档）
+    /// 翻译引擎档位（T03：embedded 默认 / ollama 增强档 / cloud P2 显式开关）
     pub translate_engine: Mutex<EngineKind>,
     /// 目标语言简码（zh/en/ja）
     pub target_lang: Mutex<String>,
+    /// 云翻译配置（T05 P2：api_base/model 可持久化部分；API key 只在环境变量）
+    pub cloud_config: std::sync::Mutex<crate::translate::cloud::CloudConfig>,
     /// 历史库（T05：内层 None = 打开失败已降级——字幕流不受影响，面板如实提示；
     /// Mutex 是 setup 期注入所需——manage 在 Builder 链先挂占位，setup 里 app data dir 可用后填充）
     pub history: std::sync::Mutex<Option<std::sync::Arc<crate::history::HistoryDb>>>,
@@ -50,6 +52,7 @@ impl AppState {
             translate_enabled: Mutex::new(true),
             translate_engine: Mutex::new(EngineKind::Embedded),
             target_lang: Mutex::new("zh".to_string()),
+            cloud_config: std::sync::Mutex::new(crate::translate::cloud::CloudConfig::default()),
             history: Mutex::new(None),
             whisper_download: std::sync::Arc::new(crate::asr::whisper_model::DownloadHandle::default()),
             running: AtomicBool::new(false),
@@ -144,5 +147,21 @@ impl AppState {
             .target_lang
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = lang;
+    }
+
+    /// 云翻译配置快照（T05 P2）
+    pub fn current_cloud_config(&self) -> crate::translate::cloud::CloudConfig {
+        self.cloud_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 云翻译配置更新（normalize 已在命令层校验；失败不落库）
+    pub fn set_cloud_config(&self, cfg: crate::translate::cloud::CloudConfig) {
+        *self
+            .cloud_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cfg;
     }
 }

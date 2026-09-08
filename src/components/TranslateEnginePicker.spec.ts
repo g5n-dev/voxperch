@@ -57,6 +57,15 @@ describe("translate engine picking semantics", () => {
     expect(settings.translateEnabled).toBe(true);
   });
 
+  it("切到 cloud（二次确认通过后）：set_translate_engine + enabled=true", async () => {
+    await pickEngineSemantics("cloud");
+    const settings = useSettingsStore();
+    expect(invokeMock).toHaveBeenCalledWith("set_translate_engine", { engine: "cloud" });
+    expect(invokeMock).toHaveBeenCalledWith("set_translation_enabled", { enabled: true });
+    expect(settings.translateEngine).toBe("cloud");
+    expect(settings.translateEnabled).toBe(true);
+  });
+
   it("切到 off：ASR-only，enabled=false（模型卸载）", async () => {
     await pickEngineSemantics("off");
     const settings = useSettingsStore();
@@ -77,5 +86,47 @@ describe("translate engine picking semantics", () => {
   it("成功切换后刷新 translation_status", async () => {
     await pickEngineSemantics("embedded");
     expect(invokeMock).toHaveBeenCalledWith("translation_status");
+  });
+});
+
+/** 云档两步确认状态机（镜像 TranslateEnginePicker 的 cloudConfirmStage 语义） */
+describe("cloud engine two-step confirm semantics", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue(undefined);
+  });
+
+  it("第一次选 cloud 不触发 invoke，第二次确认才切换", async () => {
+    let confirmStage = 0;
+    const tryPick = async (engine: TranslateEngine): Promise<void> => {
+      if (engine === "cloud" && confirmStage === 0) {
+        confirmStage = 1;
+        return;
+      }
+      confirmStage = 0;
+      const settings = useSettingsStore();
+      await invoke("set_translate_engine", { engine });
+      settings.setTranslateEngine(engine);
+      await invoke("set_translation_enabled", { enabled: engine !== "off" });
+      settings.setTranslateEnabled(engine !== "off");
+    };
+    await tryPick("cloud");
+    expect(invokeMock).not.toHaveBeenCalled();
+    await tryPick("cloud");
+    expect(invokeMock).toHaveBeenCalledWith("set_translate_engine", { engine: "cloud" });
+    expect(invokeMock).toHaveBeenCalledWith("set_translation_enabled", { enabled: true });
+    const settings = useSettingsStore();
+    expect(settings.translateEngine).toBe("cloud");
+  });
+
+  it("取消确认后回到未确认态", () => {
+    // resetCloudConfirm 语义：stage 归零
+    let confirmStage = 1;
+    const resetCloudConfirm = () => {
+      confirmStage = 0;
+    };
+    resetCloudConfirm();
+    expect(confirmStage).toBe(0);
   });
 });

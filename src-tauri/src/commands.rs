@@ -18,7 +18,7 @@ use crate::pipeline::{
 use crate::state::AppState;
 use crate::translate::embedded::{self, EmbeddedTranslator};
 use crate::translate::ollama::{self, OllamaTranslator};
-use crate::translate::{EngineKind, TranslateError};
+use crate::translate::{cloud, EngineKind, TranslateError, Translator};
 
 /// 显示悬浮窗（不抢焦点）
 #[tauri::command]
@@ -284,9 +284,10 @@ fn audio_error_payload(e: &AudioError) -> ErrorPayload {
     }
 }
 
-/// 组装翻译引擎工厂（embedded / ollama；off 档调用方不应走到）
+/// 组装翻译引擎工厂（embedded / ollama / cloud；off 档调用方不应走到）
 fn make_engine_factory_boxed(
     app: &AppHandle,
+    state: &AppState,
     engine: EngineKind,
 ) -> Result<crate::pipeline::backpressure::EngineFactory, String> {
     match engine {
@@ -307,6 +308,14 @@ fn make_engine_factory_boxed(
                 Ok(OllamaTranslator::new())
             }))
         })),
+        EngineKind::Cloud => {
+            let cfg = state.current_cloud_config();
+            Ok(Box::new(move |_kind, sink| {
+                Ok(TranslateDispatcher::start(EngineKind::Cloud, sink, move || {
+                    cloud::CloudTranslator::new(&cfg)
+                }))
+            }))
+        }
         EngineKind::Off => Err("off 档无需引擎工厂".into()),
     }
 }
@@ -356,7 +365,7 @@ fn start_pipeline_locked(
         EngineKind::Off
     };
     let (translate_cfg, engine_factory) = if engine != EngineKind::Off {
-        let factory = make_engine_factory_boxed(app, engine)?;
+        let factory = make_engine_factory_boxed(app, state, engine)?;
         (
             Some(TranslateConfig {
                 engine,
@@ -579,7 +588,7 @@ fn swap_translate_locked(
         history: history_arc(state),
     });
     let factory = if engine != EngineKind::Off {
-        make_engine_factory_boxed(app, engine)?
+        make_engine_factory_boxed(app, state, engine)?
     } else {
         // off 档：swap_translate 内部直接停旧 + disable，无需工厂
         Box::new(|_e, _s| Err(TranslateError::Cancelled))
@@ -649,6 +658,69 @@ pub fn probe_ollama() -> serde_json::Value {
     })
 }
 
+// ===== T05 P2 云翻译（显式开关：默认关闭 + 二次确认 + 仅发文本；HTTPS-only）=====
+
+/// 云翻译配置读写（api_base/model；API key 只在环境变量，永不下发前端）
+#[tauri::command]
+pub fn cloud_config(
+    state: State<'_, AppState>,
+    api_base: Option<String>,
+    model: Option<String>,
+) -> Result<serde_json::Value, String> {
+    // 写路径：两参齐全才更新（normalize 失败即拒，不落库）
+    if let (Some(base), Some(m)) = (api_base, model) {
+        let cfg = crate::translate::cloud::CloudConfig {
+            api_base: base,
+            model: m,
+        };
+        let normalized = cfg
+            .normalize()
+            .map_err(|e| format!("{}|{}", e.code(), e.user_hint()))?;
+        log::info!(
+            "cloud config updated: base={} model={}",
+            normalized.api_base,
+            normalized.model
+        );
+        state.set_cloud_config(normalized);
+    }
+    let cur = state.current_cloud_config();
+    Ok(serde_json::json!({
+        "apiBase": cur.api_base,
+        "model": cur.model,
+        "keyConfigured": cloud::api_key_from_env().is_some(),
+        "defaultBase": cloud::DEFAULT_API_BASE,
+        "defaultModel": cloud::DEFAULT_MODEL,
+    }))
+}
+
+/// 云翻译连通性探测（发送 1 句 "Hello" 译中文；密钥错/网络断如实报错，
+/// 不静默失败——用户在二次确认前能知道云档是否真的可用）
+#[tauri::command]
+pub fn probe_cloud(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let cfg = state.current_cloud_config();
+    let mut t = match cloud::CloudTranslator::new(&cfg) {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "available": false,
+                "error": format!("{}|{}", e.code(), e.user_hint()),
+            }));
+        }
+    };
+    let req = crate::translate::TranslationRequest {
+        line_id: "probe".into(),
+        text: "Hello".into(),
+        target_lang: "zh".into(),
+    };
+    match t.translate(&req) {
+        Ok(text) => Ok(serde_json::json!({ "available": true, "sample": text })),
+        Err(e) => Ok(serde_json::json!({
+            "available": false,
+            "error": format!("{}|{}", e.code(), e.user_hint()),
+        })),
+    }
+}
+
 /// 翻译链路状态（档位/丢弃计数/模型路径可用性）
 #[tauri::command]
 pub fn translation_status(app: AppHandle, state: State<'_, AppState>) -> serde_json::Value {
@@ -669,12 +741,18 @@ pub fn translation_status(app: AppHandle, state: State<'_, AppState>) -> serde_j
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|p| p.translate_status());
+    let cloud = state.current_cloud_config();
     serde_json::json!({
         "engine": engine.as_str(),
         "enabled": state.translate_enabled(),
         "targetLang": state.current_target_lang(),
         "modelPath": model_path.to_string_lossy(),
         "modelExists": model_path.exists(),
+        "cloud": {
+            "apiBase": cloud.api_base,
+            "model": cloud.model,
+            "keyConfigured": cloud::api_key_from_env().is_some(),
+        },
         "dispatcher": dispatcher_status,
     })
 }

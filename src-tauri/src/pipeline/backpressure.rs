@@ -88,7 +88,7 @@ impl TranslateDispatcher {
         let dropped2 = Arc::clone(&dropped);
         let worker = thread::Builder::new()
             .name("ls-translate".into())
-            .spawn(move || run_scheduler(rx, sink, engine_factory, dropped2))
+            .spawn(move || run_scheduler(rx, sink, engine_factory, dropped2, engine))
             .expect("spawn translate scheduler");
         Self {
             tx: Some(tx),
@@ -145,12 +145,13 @@ impl Drop for TranslateDispatcher {
     }
 }
 
-/// 调度线程主循环
+/// 调度线程主循环（per-engine 超时：云档 5.5s / 本地档 2.5s，EngineKind::timeout）
 fn run_scheduler<T, F>(
     rx: mpsc::Receiver<TranslationRequest>,
     sink: Arc<dyn TranslateSink>,
     engine_factory: F,
     dropped: Arc<std::sync::atomic::AtomicU64>,
+    engine: EngineKind,
 ) where
     T: Translator + Send + 'static,
     F: FnOnce() -> Result<T, TranslateError> + Send + Clone + 'static,
@@ -291,7 +292,7 @@ fn run_scheduler<T, F>(
                     None => break Err(TranslateError::EmbeddedInit("engine respawn failed".into())),
                 }
             }
-            match reply_rx.recv_timeout(TRANSLATE_TIMEOUT) {
+            match reply_rx.recv_timeout(engine.timeout()) {
                 Ok(r) => break r,
                 Err(_) => {
                     // 超时：弃用当前引擎（drop 发送端 → 旧线程跑完自然退出释放权重），
