@@ -28,6 +28,8 @@ pub struct AppState {
     /// 历史库（T05：内层 None = 打开失败已降级——字幕流不受影响，面板如实提示；
     /// Mutex 是 setup 期注入所需——manage 在 Builder 链先挂占位，setup 里 app data dir 可用后填充）
     pub history: std::sync::Mutex<Option<std::sync::Arc<crate::history::HistoryDb>>>,
+    /// whisper 模型下载状态（T04：单下载实例互斥 + 进度查询；Arc 供下载线程共享）
+    pub whisper_download: std::sync::Arc<crate::asr::whisper_model::DownloadHandle>,
     /// 便捷状态查询（与前端 SessionState 对齐的字符串由命令层映射）
     pub running: AtomicBool,
 }
@@ -49,8 +51,14 @@ impl AppState {
             translate_engine: Mutex::new(EngineKind::Embedded),
             target_lang: Mutex::new("zh".to_string()),
             history: Mutex::new(None),
+            whisper_download: std::sync::Arc::new(crate::asr::whisper_model::DownloadHandle::default()),
             running: AtomicBool::new(false),
         }
+    }
+
+    /// whisper 下载句柄（命令层/下载线程共享）
+    pub fn whisper_download_arc(&self) -> std::sync::Arc<crate::asr::whisper_model::DownloadHandle> {
+        std::sync::Arc::clone(&self.whisper_download)
     }
 
     /// 历史库句柄（T05：setup 注入后可用；降级态返回 None）

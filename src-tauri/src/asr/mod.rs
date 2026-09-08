@@ -1,9 +1,12 @@
 //! ASR 层（T02.5）：识别模式枚举 + AsrSink trait + 系统 Speech 引擎。
+//! T04 起 whisper 高精度档（whisper-rs Metal + VAD 分段 + 模型下载管理）。
 //!
 //! 工程约定（架构“ASR 层约定”）：partial 事件不上屏以外的任何副作用（不写库、
 //! 不送翻译）；只有 final 触发入库与翻译，避免半成品污染历史与译文。
 
 pub mod system;
+pub mod whisper;
+pub mod whisper_model;
 
 use thiserror::Error;
 
@@ -58,6 +61,12 @@ pub enum AsrError {
     /// 音频/识别管道已停止（正常关闭路径）
     #[error("识别已停止")]
     Stopped,
+    /// whisper 引擎初始化失败（模型缺失/损坏/GPU 不可用）
+    #[error("whisper 引擎初始化失败: {0}")]
+    WhisperInit(String),
+    /// whisper 转录运行期错误
+    #[error("whisper 转录失败: {0}")]
+    WhisperSession(String),
 }
 
 impl AsrError {
@@ -70,6 +79,8 @@ impl AsrError {
             AsrError::SessionFailed(_) => "asr-session-failed",
             AsrError::UnknownCode(_) => "asr-unknown",
             AsrError::Stopped => "asr-stopped",
+            AsrError::WhisperInit(_) => "whisper-init-failed",
+            AsrError::WhisperSession(_) => "whisper-transcribe-failed",
         }
     }
 
@@ -83,11 +94,15 @@ impl AsrError {
                 format!("系统语音识别不支持 {l}，请在设置页切换识别语言")
             }
             AsrError::NotOnDevice(l) => format!(
-                "{l} 暂不支持本机识别：可在 系统设置 → 键盘 → 听写 中下载语言资产，或等待 whisper 档（M2）"
+                "{l} 暂不支持本机识别：可在 系统设置 → 键盘 → 听写 中下载语言资产，或切换 whisper 高精度档"
             ),
             AsrError::SessionFailed(_) => "识别会话异常，正在自动恢复…（多次出现请重启应用）".into(),
             AsrError::UnknownCode(_) => "识别内部错误，请重试或重启应用".into(),
             AsrError::Stopped => "字幕识别已停止".into(),
+            AsrError::WhisperInit(d) => {
+                format!("whisper 高精度档启动失败：{d}（请确认模型已下载完整）")
+            }
+            AsrError::WhisperSession(_) => "whisper 转译失败，本段已跳过".into(),
         }
     }
 }

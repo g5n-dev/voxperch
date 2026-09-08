@@ -7,6 +7,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
+const listenMock = vi.fn().mockResolvedValue(() => {});
+
+// T04: AsrModePicker onMounted 会 listen whisper-model-progress 事件
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: unknown[]) => listenMock(...args),
+}));
+
 import { mount } from "@vue/test-utils";
 
 import SettingsView from "@/views/SettingsView.vue";

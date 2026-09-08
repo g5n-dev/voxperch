@@ -63,18 +63,20 @@ pub fn window_info(window: Window) -> serde_json::Value {
 
 // ===== T02.5 系统 ASR =====
 
-/// ASR 状态（授权 + 当前配置 + 语言能力）
+/// ASR 状态（授权 + 当前配置 + 语言能力；T04 起 + whisper 模型就绪态）
 #[tauri::command]
-pub fn asr_status(state: State<'_, AppState>) -> serde_json::Value {
+pub fn asr_status(app: AppHandle, state: State<'_, AppState>) -> serde_json::Value {
     let auth = crate::asr::system::authorization_status();
     let locale = state.current_asr_locale();
     // 语言能力（onDevice）单查——全量枚举走 asr_locales（设置页懒加载）
     let on_device = crate::asr::system::locale_ondevice(&locale);
+    let whisper_ready = crate::asr::whisper_model::model_ready(&whisper_models_dir(&app));
     serde_json::json!({
         "authStatus": auth.as_str(),
         "locale": locale,
         "mode": state.current_asr_mode().as_str(),
         "localeOnDevice": on_device,
+        "whisperReady": whisper_ready,
     })
 }
 
@@ -118,13 +120,102 @@ pub fn set_asr_language(
     Ok(())
 }
 
-/// 设置识别模式（system-auto / system-ondevice）
+/// 设置识别模式（system-auto / system-ondevice / whisper）；运行中热重启生效
+/// （T04 起 whisper 为真实档位——引擎切换 = 管道 ASR 线程重建，音频流短暂重启）
 #[tauri::command]
-pub fn set_asr_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
+pub fn set_asr_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<(), String> {
     let m = crate::asr::AsrMode::parse(&mode)
         .ok_or_else(|| format!("unknown asr mode: {mode}"))?;
+    // whisper 档前置校验：模型未就绪直接拒绝（不打断当前运行中的识别）
+    if m == crate::asr::AsrMode::Whisper {
+        let dir = whisper_models_dir(&app);
+        if !crate::asr::whisper_model::model_ready(&dir) {
+            return Err(
+                "whisper-model-missing|whisper 模型未下载，请先在设置页下载（约 148MB）"
+                    .to_string(),
+            );
+        }
+    }
+    let was_running = state.is_running();
+    if was_running {
+        stop_capture(state.clone())?;
+    }
     state.set_asr_mode(m);
+    if was_running {
+        start_capture(app, state)?;
+    }
     Ok(())
+}
+
+// ===== T04 whisper 高精度档 =====
+
+/// whisper 模型下载状态查询（设置页档位卡数据源）
+#[tauri::command]
+pub fn whisper_model_status(app: AppHandle, state: State<'_, AppState>) -> serde_json::Value {
+    let dir = whisper_models_dir(&app);
+    let running = *state.whisper_download.state.lock().unwrap_or_else(|e| e.into_inner())
+        == crate::asr::whisper_model::DownloadState::Running;
+    let progress = state
+        .whisper_download
+        .progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    serde_json::json!({
+        "ready": crate::asr::whisper_model::model_ready(&dir),
+        "modelPath": crate::asr::whisper_model::model_path(&dir).to_string_lossy(),
+        "modelSize": crate::asr::whisper_model::MODEL_SIZE,
+        "downloading": running,
+        "progress": progress,
+    })
+}
+
+/// 开始下载 whisper 模型（后台线程 + 断点续传 + 进度事件 whisper-model-progress）
+#[tauri::command]
+pub fn whisper_model_download(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let dir = whisper_models_dir(&app);
+    // 进度事件出口注入（emit 到全部窗口）
+    {
+        let app2 = app.clone();
+        let mut cb = state
+            .whisper_download
+            .on_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *cb = Some(Box::new(move |p| {
+            let _ = app2.emit("whisper-model-progress", &p);
+        }));
+    }
+    let app2 = app.clone();
+    crate::asr::whisper_model::start_download(&dir, &state.whisper_download_arc()).map_err(|e| {
+        let _ = app2.emit(
+            EVENT_ERROR,
+            ErrorPayload {
+                code: e.code().to_string(),
+                user_hint: e.user_hint(),
+                detail: Some(e.to_string()),
+            },
+        );
+        format!("{}|{}", e.code(), e.user_hint())
+    })?;
+    Ok(())
+}
+
+/// 取消下载（.part 保留供续传）
+#[tauri::command]
+pub fn whisper_model_cancel(state: State<'_, AppState>) {
+    crate::asr::whisper_model::cancel_download(&state.whisper_download_arc());
+}
+
+/// whisper 模型目录（app_data_dir/models）
+fn whisper_models_dir(app: &AppHandle) -> std::path::PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
 // ===== T02 音频捕获控制 =====
@@ -231,7 +322,34 @@ fn start_pipeline_locked(
         app: app.clone(),
         history: history_arc(state),
     });
-    let asr = Some((state.current_asr_locale(), state.current_asr_mode()));
+    // T04：whisper 档 ASR locale 编码为 "模型路径::语言"（pipeline 分流用）；
+    // 模型未就绪时前置失败（不启动管道，错误直达用户）
+    let mode = state.current_asr_mode();
+    let asr = if mode == crate::asr::AsrMode::Whisper {
+        let dir = whisper_models_dir(app);
+        if !crate::asr::whisper_model::model_ready(&dir) {
+            let payload = ErrorPayload {
+                code: "whisper-model-missing".into(),
+                user_hint: "whisper 模型未下载，请到设置页先下载模型（约 148MB）".into(),
+                detail: None,
+            };
+            let _ = app.emit(EVENT_ERROR, payload.clone());
+            return Err(format!("{}|{}", payload.code, payload.user_hint));
+        }
+        // whisper 语言映射：asr_locale（BCP 47，如 zh-CN）取主语言子 tag（zh/en/ja…）
+        let lang = state
+            .current_asr_locale()
+            .split('-')
+            .next()
+            .unwrap_or("en")
+            .to_string();
+        Some((
+            crate::asr::whisper_model::model_path(&dir).to_string_lossy().to_string() + "::" + &lang,
+            mode,
+        ))
+    } else {
+        Some((state.current_asr_locale(), mode))
+    };
     let engine = if state.translate_enabled() {
         state.current_translate_engine()
     } else {

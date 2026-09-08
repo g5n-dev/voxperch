@@ -30,6 +30,8 @@ rubato = "0.16"
 # T03 内置翻译：llama.cpp 绑定（Metal 加速，cmake 构建原生库）
 llama-cpp-2 = { version = "0.1.156", features = ["metal"] }
 encoding_rs = "0.8"
+# T04 whisper 高精度档：whisper.cpp 绑定（Metal；sys crate 内置 whisper.cpp 源码编译）
+whisper-rs = { version = "0.16", features = ["metal"] }
 
 # T03.5 压测切片退出路径：llama.cpp 0.1.156 Metal 静态析构 abort 需 _exit 裸退出
 libc = "0.2"

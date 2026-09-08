@@ -504,6 +504,7 @@ fn run_pipeline(
 
 /// ASR 消费主循环（T02.5）：16k mono 流 → Speech 桥 → partial/final 事件。
 /// 会话续接：final 后/55s 无 final 时 tick 重建（见 asr/system.rs）。
+/// T04 起 whisper 档分流到 asr/whisper.rs（VAD 分段 + 段推理，无 partial）。
 fn run_asr(
     locale: String,
     mode: AsrMode,
@@ -511,6 +512,16 @@ fn run_asr(
     sink: std::sync::Arc<dyn AsrSink>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    // whisper 档：独立引擎循环（模型路径由调用方以 "path::lang" 复合格式传入——
+    // 保持 Pipeline::start 签名不变，:: 做路径分隔符（macOS 路径不含 ::）
+    if mode == AsrMode::Whisper {
+        let (path, lang) = match locale.split_once("::") {
+            Some((p, l)) => (p.to_string(), l.to_string()),
+            None => (locale.clone(), locale),
+        };
+        crate::asr::whisper::run_whisper_asr(path, lang, samples, sink, stop, mode);
+        return;
+    }
     log::info!("asr thread start: locale={locale} mode={}", mode.as_str());
     let mut engine = SystemSpeechEngine::new(&locale, mode, sink);
     if let Err(e) = engine.start_session() {
