@@ -618,7 +618,7 @@ mod tests {
             let (tx, rx) = mpsc::channel::<Vec<f32>>();
             thread::spawn(move || {
                 for i in 0..10 {
-                    let chunk: Vec<f32> = if loud && i >= 3 && i < 8 {
+                    let chunk: Vec<f32> = if loud && (3..8).contains(&i) {
                         // 有声块：0.5 幅度正弦
                         (0..TARGET_RATE / 10)
                             .map(|k| {
@@ -692,7 +692,9 @@ mod tests {
         assert!(pipeline.is_running());
 
         // 电平事件：至少收到有声窗口的非零电平（FakeSource 1s 断流后线程退出）
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // deadline 3s→6s：全量测试并行负载下机器偶发调度延迟（Run #7 遗留 P1），
+        // 有声窗口必然出现只是检测点等待变慢——放宽观察窗不放松断言语义
+        let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             let levels = sink.last_level.lock().unwrap().clone();
             if levels.iter().any(|&l| l > 0.05) {

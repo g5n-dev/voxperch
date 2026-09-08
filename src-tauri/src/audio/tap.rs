@@ -306,10 +306,12 @@ fn map_os_err(ctor: fn(String) -> AudioError) -> impl Fn(cidre::os::Error) -> Au
 
 #[cfg(test)]
 mod tests {
+    // 常量约束编译期自检（clippy assertions_on_constants 建议：匿名常量上下文）
+    const _: () = assert!(super::CALLBACK_QUEUE_CAP >= 16);
+
     #[test]
     fn chunk_cap_sane() {
         // 48kHz 下 16384 帧 ≈ 341ms，覆盖 CoreAudio 异常大块
         assert_eq!(super::CALLBACK_CHUNK_MAX_FRAMES, 16_384);
-        assert!(super::CALLBACK_QUEUE_CAP >= 16);
     }
 }

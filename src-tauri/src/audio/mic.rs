@@ -223,8 +223,7 @@ impl AudioSource for MicSource {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn queue_cap_sane() {
-        assert!(super::MIC_QUEUE_CAP >= 16);
-    }
+    // 常量约束编译期自检（clippy assertions_on_constants 建议：匿名常量上下文）。
+    // 运行时 queue_cap_sane 已删——与 const 断言语义完全重复。
+    const _: () = assert!(super::MIC_QUEUE_CAP >= 16);
 }

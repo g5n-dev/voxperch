@@ -28,8 +28,6 @@ struct StressSink {
     /// 心跳到达时刻（节奏分析）
     beat_times: Mutex<Vec<Instant>>,
     errors: AtomicU64,
-    first_beat: Mutex<Option<Instant>>,
-    last_beat: Mutex<Option<Instant>>,
 }
 
 impl EventSink for StressSink {
@@ -54,8 +52,6 @@ impl StressSink {
             beats: AtomicU64::new(0),
             beat_times: Mutex::new(vec![]),
             errors: AtomicU64::new(0),
-            first_beat: Mutex::new(None),
-            last_beat: Mutex::new(None),
         }
     }
 }
