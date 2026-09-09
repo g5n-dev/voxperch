@@ -2,7 +2,8 @@ import { fileURLToPath, URL } from "node:url";
 
 import vue from "@vitejs/plugin-vue";
 import tailwindcss from "@tailwindcss/vite";
-import { defineConfig } from "vite";
+// vitest 4 起需从 vitest/config 导入 defineConfig 以获得 test 字段类型（vitest 3 依赖模块增强的方式已移除）
+import { defineConfig } from "vitest/config";
 
 // 双入口构建：overlay（悬浮字幕）与 settings（设置窗）各自挂载对应视图。
 // Tauri 侧窗口 webview_url 使用 {entry}.html，Vite 多页输入与之一一对应。
