@@ -61,7 +61,7 @@ for st in "$PLAN_ARTIFACTS"/soak-*.status; do
         fi
         # RUNNING 但进程已死：标记 KILLED 后放行（上次中断的场景）
         echo "KILLED pid=$PID ended=$(date +%Y-%m-%dT%H:%M:%S) reason=process-vanished" >> "$st"
-        echo "WARN: 发现僵死状态 $st（pid $PID 已不存在），已标记 KILLED" >&2
+        echo "WARN: 发现僵死状态 ${st}（pid ${PID} 已不存在），已标记 KILLED" >&2
     fi
 done
 
