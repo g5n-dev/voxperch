@@ -164,9 +164,11 @@ fn spawn_audio_loop(mode: &AudioMode, secs: u64) {
             };
             println!("audio: silent loop {}", wav.display());
             // 循环次数 = 窗口/60s + 2 冗余；afplay 串行播放 60s 文件天然续接
+            // stdout 必须一并重定向：否则 afplay 孙进程持有 cargo|tee 管道写端，
+            // 测试退出后脚本要等全部循环播完才收尾（PASS 落盘被拖慢数分钟）
             let loops = secs / 60 + 2;
             let script = format!(
-                "for i in $(seq 1 {loops}); do afplay '{}' 2>/dev/null; done &",
+                "for i in $(seq 1 {loops}); do afplay '{}' >/dev/null 2>&1; done &",
                 wav.display()
             );
             let _ = std::process::Command::new("bash")
@@ -176,7 +178,7 @@ fn spawn_audio_loop(mode: &AudioMode, secs: u64) {
         }
         AudioMode::Sfx => {
             let _ = std::process::Command::new("bash")
-                .args(["-c", "for i in $(seq 1 10); do afplay /System/Library/Sounds/Basso.aiff /System/Library/Sounds/Nero.aiff /System/Library/Sounds/Tink.aiff 2>/dev/null; done &"])
+                .args(["-c", "for i in $(seq 1 10); do afplay /System/Library/Sounds/Basso.aiff /System/Library/Sounds/Nero.aiff /System/Library/Sounds/Tink.aiff >/dev/null 2>&1; done &"])
                 .spawn();
         }
     }
