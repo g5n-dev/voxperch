@@ -233,6 +233,17 @@ fn run_scheduler<T, F>(
             }
         };
 
+        // 同语言确定性短路（P1 修复）：源=目标无需翻译，直接回填原文。
+        // 取代旧提示词逃逸口（"already in X, output as is"）——不再让模型猜方向，
+        // 且零引擎开销零延迟（不懒加载模型、零外发）
+        if req.same_language() {
+            let _ = ev_tx.send(WorkerEvent::Done(SubtitleUpdatedPayload {
+                id: req.line_id,
+                translated_text: req.text.trim().to_string(),
+            }));
+            continue;
+        }
+
         // 降级态短路：只出原文；每 10s 放行一句探测恢复
         if degraded {
             if last_probe.elapsed() < PROBE_INTERVAL {
@@ -449,6 +460,7 @@ mod tests {
         TranslationRequest {
             line_id: id.into(),
             text: format!("line-{id}"),
+            source_lang: "en".into(),
             target_lang: "zh".into(),
         }
     }

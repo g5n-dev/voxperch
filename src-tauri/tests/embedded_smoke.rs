@@ -14,11 +14,12 @@ use std::time::Instant;
 use live_subtitles_lib::translate::embedded::{resolve_model_path, EmbeddedTranslator};
 use live_subtitles_lib::translate::{TranslationRequest, Translator};
 
-fn req(text: &str, lang: &str) -> TranslationRequest {
+fn req(text: &str, source_lang: &str, target_lang: &str) -> TranslationRequest {
     TranslationRequest {
         line_id: format!("smoke-{}", ulid_like()),
         text: text.into(),
-        target_lang: lang.into(),
+        source_lang: source_lang.into(),
+        target_lang: target_lang.into(),
     }
 }
 
@@ -49,19 +50,20 @@ fn embedded_load_translate_latency_and_unload() {
     assert!(load_secs <= 10.0, "模型加载 {load_secs:.2}s 超过 10s 验收线");
 
     // 2/3. 单句延迟采样（首句 + 复用句对比）
+    // (text, source, target)——P1 修复后方向由链路显式给出
     let cases = [
-        ("Hello everyone, welcome to today's presentation.", "zh"),
-        ("This is the second sentence with the cache warm.", "zh"),
-        ("The quick brown fox jumps over the lazy dog near the river bank.", "zh"),
-        ("今天我们来讲一下实时字幕系统的整体架构设计。", "en"),
-        ("模型加载完成后，后续句子应该明显更快。", "en"),
+        ("Hello everyone, welcome to today's presentation.", "en", "zh"),
+        ("This is the second sentence with the cache warm.", "en", "zh"),
+        ("The quick brown fox jumps over the lazy dog near the river bank.", "en", "zh"),
+        ("今天我们来讲一下实时字幕系统的整体架构设计。", "zh", "en"),
+        ("模型加载完成后，后续句子应该明显更快。", "zh", "en"),
     ];
     let mut first: Option<f64> = None;
     let mut rest_total = 0.0;
     let mut rest_n = 0;
-    for (i, (text, lang)) in cases.iter().enumerate() {
+    for (i, (text, src, lang)) in cases.iter().enumerate() {
         let t = Instant::now();
-        let out = engine.translate(&req(text, lang)).expect("translate");
+        let out = engine.translate(&req(text, src, lang)).expect("translate");
         let dt = t.elapsed().as_secs_f64();
         if i == 0 {
             first = Some(dt);
@@ -84,8 +86,8 @@ fn embedded_load_translate_latency_and_unload() {
     );
 
     // 4. 双向质量抽查输出（人工评估）
-    let zh_out = engine.translate(&req("Nice to meet you all.", "zh")).unwrap();
-    let en_out = engine.translate(&req("很高兴见到大家。", "en")).unwrap();
+    let zh_out = engine.translate(&req("Nice to meet you all.", "en", "zh")).unwrap();
+    let en_out = engine.translate(&req("很高兴见到大家。", "zh", "en")).unwrap();
     println!("quality: EN→ZH 'Nice to meet you all.' => {zh_out}");
     println!("quality: ZH→EN '很高兴见到大家。' => {en_out}");
 

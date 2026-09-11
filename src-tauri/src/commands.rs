@@ -369,6 +369,8 @@ fn start_pipeline_locked(
         (
             Some(TranslateConfig {
                 engine,
+                // 源语言从 ASR locale 确定性派生（含 whisper 复合编码）
+                source_lang: crate::translate::derive_source_lang(&asr.as_ref().map(|(l, _)| l.clone()).unwrap_or_default()),
                 target_lang: state.current_target_lang(),
             }),
             Some(factory),
@@ -581,6 +583,7 @@ fn swap_translate_locked(
     };
     let cfg = TranslateConfig {
         engine,
+        source_lang: crate::translate::derive_source_lang(&state.current_asr_locale()),
         target_lang: state.current_target_lang(),
     };
     let translate_sink: Arc<dyn TranslateSink> = Arc::new(TauriTranslateSink {
@@ -710,6 +713,7 @@ pub fn probe_cloud(state: State<'_, AppState>) -> Result<serde_json::Value, Stri
     let req = crate::translate::TranslationRequest {
         line_id: "probe".into(),
         text: "Hello".into(),
+        source_lang: "en".into(),
         target_lang: "zh".into(),
     };
     match t.translate(&req) {

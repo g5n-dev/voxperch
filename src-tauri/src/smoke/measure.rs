@@ -269,6 +269,7 @@ pub fn run_measure_and_exit() -> ! {
         Some(("zh-CN".to_string(), crate::asr::AsrMode::SystemAuto)),
         Some(TranslateConfig {
             engine: EngineKind::Embedded,
+            source_lang: "zh".into(),
             target_lang: "en".into(),
         }),
         translate_sink,

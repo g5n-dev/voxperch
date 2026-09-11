@@ -64,15 +64,39 @@ impl TranslateError {
     }
 }
 
-/// 单句翻译请求（final 定稿文本 + 目标语言）
+/// 单句翻译请求（final 定稿文本 + 源/目标语言）。
+/// source_lang 由链路确定性信息（ASR locale）派生，取代模型对方向的猜测——
+/// Iteration #4 P1「ZH→EN 偶发原样输出」根因修复
 #[derive(Debug, Clone)]
 pub struct TranslationRequest {
     /// 关联字幕行 ULID（回填事件用）
     pub line_id: String,
     /// 原文
     pub text: String,
+    /// 源语言简码（zh/en/ja；ASR locale 主语言子 tag）
+    pub source_lang: String,
     /// 目标语言简码（zh/en/ja）
     pub target_lang: String,
+}
+
+impl TranslationRequest {
+    /// 源 = 目标（同语言无需翻译；调用方确定性短路，不进引擎）
+    pub fn same_language(&self) -> bool {
+        self.source_lang == self.target_lang
+    }
+}
+
+/// 从 ASR locale 派生源语言简码。
+/// 支持两种编码：BCP 47（`zh-CN` → `zh`）与 whisper 复合（`/path/model.gguf::zh` → `zh`）
+pub fn derive_source_lang(locale: &str) -> String {
+    locale
+        .rsplit("::")
+        .next()
+        .unwrap_or(locale)
+        .split('-')
+        .next()
+        .unwrap_or("en")
+        .to_string()
 }
 
 /// 翻译器统一接口（embedded/ollama 同构；cloud 为 P2 占位）

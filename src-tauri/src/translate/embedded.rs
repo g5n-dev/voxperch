@@ -34,13 +34,16 @@ pub fn lang_name(lang: &str) -> &'static str {
     }
 }
 
-/// 系统提示词：角色锚定 + 输出风格约束（验收：无解释性废话）
+/// 系统提示词：方向锚定（from src to dst 由链路 locale 确定性给出）+ 输出风格约束。
+/// 注意：**不含** "If already in {name}, output as is" 逃逸口——该口子让 1.5b 模型
+/// 自行猜测方向，是 ZH→EN 偶发原样输出的根因（Iteration #4 P1）；同语言场景由
+/// 调度层 same_language() 确定性短路，不进模型
 pub fn system_prompt(lang: &str) -> String {
     let name = lang_name(lang);
     format!(
         "You are a live subtitle translator. Translate the user's text into {name}. \
 Output ONLY the translation in one line. No explanations, no notes, no quotes. \
-Keep the original tone. If the text is already in {name}, output it as is."
+Keep the original tone."
     )
 }
 
@@ -85,8 +88,10 @@ pub struct EmbeddedTranslator {
     used: i32,
     /// 是否已喂入 system 头（首次/reset 后重装）
     system_fed: bool,
-    /// 当前会话的目标语言（T03.5：语言变更时 KV 失配检测）
-    session_lang: Option<String>,
+    /// 当前会话的语言对（T03.5：语言对变更时 KV 失配检测）。
+    /// 判据升级：source 变了 KV 里的 user 轮历史同样失配（旧源语言原文对新方向是污染），
+    /// 因此判据从 target 单值升级为 (source, target) 二元组
+    session_langs: Option<(String, String)>,
     /// 最近 KEEP_TURNS 轮 (原文, 译文)（滑动重建时重放）
     history: Vec<(String, String)>,
     /// 解码复用（token piece → UTF-8 有状态解码）
@@ -131,7 +136,7 @@ impl EmbeddedTranslator {
             _backend: backend,
             used: 0,
             system_fed: false,
-            session_lang: None,
+            session_langs: None,
             history: Vec::new(),
             decoder: encoding_rs::UTF_8.new_decoder(),
             load_secs,
@@ -193,41 +198,36 @@ impl EmbeddedTranslator {
         Ok(())
     }
 
-    /// 确保当前目标语言下 system 头已入 KV（含历史轮）。
-    /// T03.5：目标语言变更时 KV 里是旧语言的 system 头 + 旧语言译文历史——语义失配，
-    /// 清 KV 重开新语言会话（历史也清空：旧语言译文对新语言是污染）。
-    fn ensure_head(&mut self, lang: &str) -> Result<(), TranslateError> {
-        if let Some(prev) = self.session_lang.as_ref() {
-            if prev != lang {
-                log::info!("target lang changed {prev} → {lang}: reset KV session");
+    /// 确保当前语言对下 system 头已入 KV（含历史轮）。
+    /// T03.5：语言对变更时 KV 里是旧方向的 system 头 + 旧方向译文历史——语义失配，
+    /// 清 KV 重开新方向会话（历史也清空：旧方向轮次对新方向是污染）。
+    /// 判据为 (source, target) 二元组：source 变更同样失配（旧源原文对新方向是污染）
+    fn ensure_head(&mut self, source_lang: &str, target_lang: &str) -> Result<(), TranslateError> {
+        if let Some((src, dst)) = self.session_langs.as_ref() {
+            if src != source_lang || dst != target_lang {
+                log::info!(
+                    "language pair changed ({src}→{dst}) to ({source_lang}→{target_lang}): reset KV session"
+                );
                 self.ctx.clear_kv_cache();
                 self.used = 0;
                 self.system_fed = false;
                 self.history.clear();
             }
         }
-        self.session_lang = Some(lang.to_string());
+        self.session_langs = Some((source_lang.to_string(), target_lang.to_string()));
         if self.system_fed {
             return Ok(());
         }
-        let head = render_prompt_head(&system_prompt(lang), &self.history);
+        let head = render_prompt_head(&system_prompt(target_lang), &self.history);
         self.feed(&head)?;
         self.system_fed = true;
         Ok(())
     }
 }
 
-impl Translator for EmbeddedTranslator {
-    fn translate(&mut self, req: &TranslationRequest) -> Result<String, TranslateError> {
-        self.ensure_head(&req.target_lang)?;
-        // 当前句 user 轮（会话复用：head 已在 KV，只喂新句）
-        let user_turn = format!(
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-            req.text
-        );
-        self.feed(&user_turn)?;
-
-        // 生成：贪心采样（字幕场景确定性优先，T=0.1 语义等价）+ 截断保护
+impl EmbeddedTranslator {
+    /// 一次完整生成（user 轮已喂入 KV 后调用）：贪心解码 → 输出文本
+    fn generate_once(&mut self) -> Result<String, TranslateError> {
         let mut sampler = LlamaSampler::chain_simple([LlamaSampler::greedy()]);
         let mut out = String::new();
         let mut hit_eog = false;
@@ -251,6 +251,81 @@ impl Translator for EmbeddedTranslator {
             // 截断保护触发：补 <|im_end|>\n 闭合 assistant 轮（parse_special=true），
             // 否则下一轮 user 消息拼接在无终止符的内容后，会话复用会串味
             self.feed("<|im_end|>\n")?;
+        }
+        Ok(out)
+    }
+}
+
+/// 输出语言后验（弱校验）：译文主体 script 是否为目标语言。
+/// - zh：中文字符（CJK 统一表意）占比或存在中文且无拉丁主导
+/// - en：拉丁字母主导且无中文
+///
+/// 纯数字/符号/极短文本判 None（无证据，不触发重试）
+fn output_matches_target(out: &str, target_lang: &str) -> Option<bool> {
+    let cjk: usize = out.chars().filter(|c| matches!(*c, '\u{4E00}'..='\u{9FFF}')).count();
+    let latin: usize = out.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let total_letters = cjk + latin;
+    if total_letters < 2 {
+        return None;
+    }
+    match target_lang {
+        "zh" => Some(cjk * 2 > total_letters),
+        "en" | "ja" => {
+            // ja 平假名/片假名也认；en 拉丁主导即可
+            let kana: usize = out
+                .chars()
+                .filter(|c| matches!(*c, '\u{3040}'..='\u{30FF}'))
+                .count();
+            if target_lang == "ja" {
+                let ja_total = cjk + kana + latin;
+                if ja_total < 2 {
+                    return None;
+                }
+                Some((cjk + kana) * 2 > ja_total)
+            } else {
+                Some(latin * 2 > total_letters && cjk == 0)
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Translator for EmbeddedTranslator {
+    fn translate(&mut self, req: &TranslationRequest) -> Result<String, TranslateError> {
+        // 确定性短路：同语言无需模型（调度层也短路，此处双保险——
+        // direct-call 场景如 probe/tests 不经调度层）
+        if req.same_language() {
+            return Ok(req.text.trim().to_string());
+        }
+        self.ensure_head(&req.source_lang, &req.target_lang)?;
+        // 当前句 user 轮（会话复用：head 已在 KV，只喂新句）
+        let user_turn = format!(
+            "<|im_start|>user\nTranslate from {} into {}: {}<|im_end|>\n<|im_start|>assistant\n",
+            lang_name(&req.source_lang),
+            lang_name(&req.target_lang),
+            req.text
+        );
+        self.feed(&user_turn)?;
+
+        // 生成 + 输出语言后验：小模型偶发无视指令原样输出（Iteration #4 P1），
+        // 后验发现译文 script 仍是源语言时重试一次（重新喂 user 轮强制方向）
+        let mut out = self.generate_once()?;
+        if output_matches_target(&out, &req.target_lang) == Some(false) {
+            log::warn!(
+                "output script mismatch (target={}): retry once, first={:?}",
+                req.target_lang,
+                out.chars().take(30).collect::<String>()
+            );
+            let retry_turn = format!(
+                "<|im_start|>user\nTranslate the following {src} text into {dst}. Output ONLY the {dst} translation:\n{text}<|im_end|>\n<|im_start|>assistant\n",
+                src = lang_name(&req.source_lang),
+                dst = lang_name(&req.target_lang),
+                text = req.text
+            );
+            self.feed(&retry_turn)?;
+            let second = self.generate_once()?;
+            // 二次仍不符则放弃后验（可能真是专名/混合文本），用第二次结果
+            out = second;
         }
         let trimmed = out.trim().to_string();
         if trimmed.is_empty() {
@@ -309,7 +384,8 @@ mod tests {
         let p = system_prompt("zh");
         assert!(p.contains("Simplified Chinese"));
         assert!(p.contains("ONLY the translation"));
-        assert!(system_prompt("en").contains("English"));
+        // P1 修复：逃逸口已删（模型不再自行判断「已译则原样输出」）
+        assert!(!p.contains("output it as is"));
     }
 
     #[test]
@@ -318,6 +394,47 @@ mod tests {
         assert_eq!(lang_name("en"), "English");
         assert_eq!(lang_name("ja"), "Japanese");
         assert_eq!(lang_name("xx"), "Simplified Chinese");
+    }
+
+    #[test]
+    fn output_matches_target_script_check() {
+        // zh 目标：中文主导 → true
+        assert_eq!(output_matches_target("你好，世界", "zh"), Some(true));
+        // zh 目标但输出是英文（原样输出 bug 场景）→ false（触发重试）
+        assert_eq!(
+            output_matches_target("Hello everyone welcome", "zh"),
+            Some(false)
+        );
+        // en 目标：拉丁主导无中文 → true
+        assert_eq!(output_matches_target("Hello world", "en"), Some(true));
+        // en 目标但输出是中文（原样输出 bug 场景）→ false
+        assert_eq!(output_matches_target("你好，世界", "en"), Some(false));
+        // 纯数字/符号 → None（无证据不重试）
+        assert_eq!(output_matches_target("123", "zh"), None);
+        assert_eq!(output_matches_target("", "en"), None);
+        // ja：含假名 → true
+        assert_eq!(output_matches_target("こんにちは世界", "ja"), Some(true));
+        // 未知目标语言 → None
+        assert_eq!(output_matches_target("Hello", "fr"), None);
+    }
+
+    #[test]
+    fn same_language_short_circuits_without_model() {
+        // 直接调用 translate 需要真实模型——此处仅验证请求层短路判据纯函数
+        let req = TranslationRequest {
+            line_id: "t1".into(),
+            text: "你好".into(),
+            source_lang: "zh".into(),
+            target_lang: "zh".into(),
+        };
+        assert!(req.same_language());
+        let req2 = TranslationRequest {
+            line_id: "t2".into(),
+            text: "你好".into(),
+            source_lang: "zh".into(),
+            target_lang: "en".into(),
+        };
+        assert!(!req2.same_language());
     }
 
     #[test]

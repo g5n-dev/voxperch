@@ -238,6 +238,7 @@ fn stress_slice_bilingual() {
         None, // ASR 需 .app+TCC，本切片不覆盖（见文件头注释）
         Some(TranslateConfig {
             engine: EngineKind::Embedded,
+            source_lang: "en".into(),
             target_lang: "zh".into(),
         }),
         translate_sink,

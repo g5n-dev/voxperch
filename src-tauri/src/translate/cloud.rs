@@ -77,9 +77,11 @@ pub fn api_key_from_env() -> Option<String> {
         })
 }
 
-/// 构造翻译请求体（仅文本外发；system 指令 + 用户原文，temperature 0.1）
+/// 构造翻译请求体（仅文本外发；system 指令 + 用户原文，temperature 0.1）。
+/// 方向显式化（P1 修复）：from src into dst 由链路 locale 确定性给出
 fn build_request_body(cfg: &CloudConfig, req: &TranslationRequest) -> String {
-    let lang = super::embedded::lang_name(&req.target_lang);
+    let src = super::embedded::lang_name(&req.source_lang);
+    let dst = super::embedded::lang_name(&req.target_lang);
     serde_json::json!({
         "model": cfg.model,
         "temperature": 0.1,
@@ -87,8 +89,8 @@ fn build_request_body(cfg: &CloudConfig, req: &TranslationRequest) -> String {
             {
                 "role": "system",
                 "content": format!(
-                    "You are a subtitle translator. Translate the user's text into {lang}. \
-                     Output ONLY the translation in one line, no explanations, no quotes."
+                    "You are a subtitle translator. Translate the user's text from {src} into {dst}. \
+                     Output ONLY the {dst} translation in one line, no explanations, no quotes."
                 )
             },
             { "role": "user", "content": req.text }
@@ -167,6 +169,10 @@ impl CloudTranslator {
 
 impl Translator for CloudTranslator {
     fn translate(&mut self, req: &TranslationRequest) -> Result<String, TranslateError> {
+        // 同语言确定性短路（零外发红线优先：不必要文本绝不出网）
+        if req.same_language() {
+            return Ok(req.text.trim().to_string());
+        }
         let url = format!("{}/chat/completions", self.cfg.api_base);
         let body = build_request_body(&self.cfg, req);
         // body 经 stdin（--data-binary @-）：文本任意字符安全，不进命令行不落盘
@@ -236,6 +242,7 @@ mod tests {
         TranslationRequest {
             line_id: "test".into(),
             text: text.into(),
+            source_lang: "en".into(),
             target_lang: "zh".into(),
         }
     }

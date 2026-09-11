@@ -100,9 +100,13 @@ impl Default for OllamaTranslator {
 
 impl Translator for OllamaTranslator {
     fn translate(&mut self, req: &TranslationRequest) -> Result<String, TranslateError> {
-        let lang = super::embedded::lang_name(&req.target_lang);
+        if req.same_language() {
+            return Ok(req.text.trim().to_string());
+        }
+        let src = super::embedded::lang_name(&req.source_lang);
+        let dst = super::embedded::lang_name(&req.target_lang);
         let prompt = format!(
-            "Translate the following text into {lang}. Output ONLY the translation, one line, no explanations:\n{}",
+            "Translate the following {src} text into {dst}. Output ONLY the {dst} translation, one line, no explanations:\n{}",
             req.text
         );
         let body = serde_json::json!({

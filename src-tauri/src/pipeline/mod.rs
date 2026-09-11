@@ -39,10 +39,13 @@ pub trait EventSink: Send + Sync + 'static {
     fn error(&self, payload: ErrorPayload);
 }
 
-/// 翻译配置（T03）：Pipeline::start 参数
+/// 翻译配置（T03）：Pipeline::start 参数。
+/// P1 修复：source_lang 由 ASR locale 派生（locale 主语言子 tag），
+/// 引擎层据此显式翻译方向——取代模型对「是否已译」的猜测
 #[derive(Clone)]
 pub struct TranslateConfig {
     pub engine: EngineKind,
+    pub source_lang: String,
     pub target_lang: String,
 }
 
@@ -97,20 +100,28 @@ fn asr_error_payload(e: &AsrError) -> ErrorPayload {
 /// 翻译入队端口（T03.5）：AsrEventSink 与管道共享。
 /// 可换通道——swap_translate 时旧通道 replace 为新 dispatcher 入口，
 /// 音频/ASR 流不中断，切换期间 final 原文照常上屏（译文丢一句可接受）。
+///
+/// P1 修复（Iteration #17）：携带 source_lang（ASR locale 主语言派生），
+/// 引擎层据此显式翻译方向 + 同语言确定性短路（不再让模型猜「是否已译」）
 #[derive(Clone)]
 pub struct TranslateFeeder {
     tx: Option<mpsc::Sender<TranslationRequest>>,
+    source_lang: String,
     target_lang: String,
 }
 
 impl TranslateFeeder {
-    pub fn new(tx: mpsc::Sender<TranslationRequest>, target_lang: String) -> Self {
-        Self { tx: Some(tx), target_lang }
+    pub fn new(
+        tx: mpsc::Sender<TranslationRequest>,
+        source_lang: String,
+        target_lang: String,
+    ) -> Self {
+        Self { tx: Some(tx), source_lang, target_lang }
     }
 
     /// 无通道构造（ASR-only：final 只上原文不送翻译）
-    pub fn disabled(target_lang: String) -> Self {
-        Self { tx: None, target_lang }
+    pub fn disabled(source_lang: String, target_lang: String) -> Self {
+        Self { tx: None, source_lang, target_lang }
     }
 
     /// 停止送翻译（ASR-only 切换：后续 final 只上原文）
@@ -119,9 +130,25 @@ impl TranslateFeeder {
     }
 
     /// 换新 dispatcher 入口（引擎/语言切换）
-    pub fn swap(&mut self, tx: mpsc::Sender<TranslationRequest>, target_lang: String) {
+    pub fn swap(
+        &mut self,
+        tx: mpsc::Sender<TranslationRequest>,
+        source_lang: String,
+        target_lang: String,
+    ) {
         self.tx = Some(tx);
+        self.source_lang = source_lang;
         self.target_lang = target_lang;
+    }
+
+    /// 源语言更新（set_asr_language 热重启时无需换通道，仅更新语言）
+    pub fn set_source_lang(&mut self, source_lang: String) {
+        self.source_lang = source_lang;
+    }
+
+    /// 当前语言对快照（ASR 语言热更新入口用）
+    pub fn langs(&self) -> (String, String) {
+        (self.source_lang.clone(), self.target_lang.clone())
     }
 
     /// 当前目标语言（embed 延迟克隆）
@@ -131,6 +158,7 @@ impl TranslateFeeder {
                 let _ = tx.send(TranslationRequest {
                     line_id: line_id.to_string(),
                     text: text.to_string(),
+                    source_lang: self.source_lang.clone(),
                     target_lang: self.target_lang.clone(),
                 });
             }
@@ -272,9 +300,13 @@ impl Pipeline {
         // swap_translate/disable_translate 原位换通道，音频/ASR 流不中断
         let feeder = std::sync::Arc::new(Mutex::new(match (&translate, translate_tx.as_ref()) {
             (Some(cfg), Some(tx)) if cfg.engine != EngineKind::Off => {
-                TranslateFeeder::new(tx.clone(), cfg.target_lang.clone())
+                TranslateFeeder::new(tx.clone(), cfg.source_lang.clone(), cfg.target_lang.clone())
             }
             _ => TranslateFeeder::disabled(
+                translate
+                    .as_ref()
+                    .map(|c| c.source_lang.clone())
+                    .unwrap_or_default(),
                 translate.as_ref().map(|c| c.target_lang.clone()).unwrap_or_default(),
             ),
         }));
@@ -352,7 +384,7 @@ impl Pipeline {
         self.feeder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .swap(new_tx, cfg.target_lang);
+            .swap(new_tx, cfg.source_lang, cfg.target_lang);
         // 旧 dispatcher 停止（排空在途；旧引擎线程退出释放权重）
         if let Some(mut old) = self.translate.take() {
             old.stop();
@@ -1013,6 +1045,7 @@ mod tests {
             None,
             Some(TranslateConfig {
                 engine: EngineKind::Embedded,
+                source_lang: "en".into(),
                 target_lang: "zh".into(),
             }),
             StdArc::clone(&translate_sink),
@@ -1038,6 +1071,7 @@ mod tests {
             .swap_translate(
                 TranslateConfig {
                     engine: EngineKind::Embedded,
+                    source_lang: "zh".into(),
                     target_lang: "en".into(),
                 },
                 StdArc::clone(&translate_sink),
@@ -1060,6 +1094,7 @@ mod tests {
             .swap_translate(
                 TranslateConfig {
                     engine: EngineKind::Off,
+                    source_lang: "zh".into(),
                     target_lang: "en".into(),
                 },
                 StdArc::clone(&translate_sink),
