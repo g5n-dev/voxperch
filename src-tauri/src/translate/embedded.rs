@@ -256,34 +256,49 @@ impl EmbeddedTranslator {
     }
 }
 
-/// 输出语言后验（弱校验）：译文主体 script 是否为目标语言。
-/// - zh：中文字符（CJK 统一表意）占比或存在中文且无拉丁主导
-/// - en：拉丁字母主导且无中文
+/// 输出语言后验（弱校验，Iteration #17 P2 放宽）：译文是否含目标语言证据。
+/// 设计目标变了——从「证明是目标语言」放宽为「排除明显仍是源语言」：
+/// - zh：**有任一中文字符即过**（科技字幕常含高占比拉丁专名，正确译文中文可能不过半；
+///   原样输出 bug 场景是纯源文零中文，仍被捕获）
+/// - en：拉丁占比 >50% 即过（可含中文专名；纯中文零拉丁判不符）
+/// - ja：有假名或汉字即过（假名是日语独有铁证；纯拉丁判不符）
 ///
+/// 诚实取舍：zh→ja 方向的纯汉字中文原样输出与合法日语汉字句不可区分，判过
+/// （弱校验宁可漏判不误判重试——重试有 +0.3s 代价，且回填结果仍正确）。
 /// 纯数字/符号/极短文本判 None（无证据，不触发重试）
 fn output_matches_target(out: &str, target_lang: &str) -> Option<bool> {
     let cjk: usize = out.chars().filter(|c| matches!(*c, '\u{4E00}'..='\u{9FFF}')).count();
     let latin: usize = out.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    let total_letters = cjk + latin;
-    if total_letters < 2 {
-        return None;
-    }
+    let kana: usize = out
+        .chars()
+        .filter(|c| matches!(*c, '\u{3040}'..='\u{30FF}'))
+        .count();
     match target_lang {
-        "zh" => Some(cjk * 2 > total_letters),
-        "en" | "ja" => {
-            // ja 平假名/片假名也认；en 拉丁主导即可
-            let kana: usize = out
-                .chars()
-                .filter(|c| matches!(*c, '\u{3040}'..='\u{30FF}'))
-                .count();
-            if target_lang == "ja" {
-                let ja_total = cjk + kana + latin;
-                if ja_total < 2 {
-                    return None;
-                }
-                Some((cjk + kana) * 2 > ja_total)
+        // zh 判据放宽（Iteration #17 P2 升级）：科技字幕常含高占比拉丁专名
+        // （iPhone/Apple/USB-C…），正确译文可能中文不过半——**有任一中文字符即判
+        // 相符**；原样输出 bug 场景是纯源文零中文，仍被捕获触发重试
+        "zh" => (cjk > 0).then_some(true).or_else(|| {
+            (latin >= 2).then_some(false)
+        }),
+        // en 判据放宽：去掉 cjk==0 硬条件——正确英文译文可保留中文专名
+        // （长城/Great Wall 类）；拉丁主导（>50%）即判相符；纯中文原样
+        // 输出场景 latin=0 仍判不符触发重试
+        "en" => {
+            if latin >= 2 && latin * 2 > latin + cjk {
+                Some(true)
+            } else if cjk + kana >= 2 && latin == 0 {
+                Some(false)
             } else {
-                Some(latin * 2 > total_letters && cjk == 0)
+                None
+            }
+        }
+        // ja 判据放宽：假名是日语独有铁证（zh/en 译文不会含假名），
+        // **有任一假名即判相符**；汉字占比要求去掉
+        "ja" => {
+            if kana > 0 || cjk > 0 {
+                Some(true)
+            } else {
+                (latin >= 2).then_some(false)
             }
         }
         _ => None,
@@ -416,6 +431,33 @@ mod tests {
         assert_eq!(output_matches_target("こんにちは世界", "ja"), Some(true));
         // 未知目标语言 → None
         assert_eq!(output_matches_target("Hello", "fr"), None);
+    }
+
+    #[test]
+    fn output_matches_target_proper_noun_scenes() {
+        // Iteration #17 P2 升级回归：拉丁专名高占比的正确译文不再误触发重试
+        // zh 目标·科技字幕场景：iPhone/Apple 专名占比高但含中文 → true（旧判据误判 false）
+        assert_eq!(
+            output_matches_target("iPhone 17 Pro Max 由 Apple 发布", "zh"),
+            Some(true)
+        );
+        // zh 目标·极端专名场景：仅一个中文字 + 多个拉丁词 → true
+        assert_eq!(output_matches_target("USB-C 接口速率可达 40Gbps", "zh"), Some(true));
+        // en 目标·保留中文专名的正确译文：长城 + 拉丁主导 → true（旧判据 cjk==0 误判 false）
+        assert_eq!(
+            output_matches_target("The Great Wall 长城 is magnificent", "en"),
+            Some(true)
+        );
+        // en 目标·原样输出 bug 场景不变：纯中文零拉丁 → false（触发重试）
+        assert_eq!(output_matches_target("你好，欢迎来到北京", "en"), Some(false));
+        // zh 目标·原样输出 bug 场景不变：纯英文零中文 → false
+        assert_eq!(output_matches_target("Welcome to the keynote", "zh"), Some(false));
+        // ja 目标·纯汉字标语（日本汉字词合法输出，无假名）：cjk>0 → true
+        assert_eq!(output_matches_target("東京大学", "ja"), Some(true));
+        // ja 目标·原样输出 bug 场景：纯中文长句零假名零拉丁 → false？
+        // 注意：纯汉字句 cjk>0 判 true——与中文原样输出不可区分（诚实取舍，
+        // 见函数 doc 注释）；拉丁句仍判 false
+        assert_eq!(output_matches_target("Hello everyone", "ja"), Some(false));
     }
 
     #[test]
