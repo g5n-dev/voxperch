@@ -10,6 +10,7 @@ pub mod audio;
 pub mod events;
 pub mod history;
 pub mod pipeline;
+pub mod smoke;
 pub mod translate;
 mod commands;
 mod state;
@@ -30,6 +31,12 @@ const TOGGLE_SHORTCUT: &str = "CmdOrControl+Shift+L";
 
 pub fn run() {
     use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
+
+    // P0 自测量 harness（Run #15）：env 门控分流——.app 产物内跑真实链路测量
+    // （C-1 授权检查 + C-2 <1s partial + D-1 译文回填）；不进 Builder，无头退出
+    if smoke::measure::should_run() {
+        smoke::measure::run_measure_and_exit();
+    }
 
     // 全局快捷键 Cmd+Shift+L：任意前台应用中显隐悬浮窗（插件只注册一次，handler 在此定义）
     let shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyL);
