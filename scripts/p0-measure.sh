@@ -14,6 +14,8 @@
 #           FAIL = 指标未达标或链路错误（failReason 有详情）。
 #
 # 注意：测量期间会外放 ~4s 中文语音（say Tingting 合成），请勿静音模式运行。
+# Run #16 起：若未授权，运行中会自动弹系统授权窗口——请点击「允许」，
+# 之后脚本自动继续完成全部测量，无需其他操作。
 #
 # 退出码：0 = PASS 或 WAIT_USER（均属正常语义）；1 = FAIL/产物问题/超时
 
@@ -72,12 +74,13 @@ echo "log: ${RUN_LOG}"
     --stderr "$RUN_LOG" \
     "$APP"
 
-# ---------- 等报告（harness 最长 ~90s：预热 45s + 测量 30s + 余量）----------
+# ---------- 等报告（Run #16 起授权弹窗自动触发：NotDetermined 时 harness 最多等
+# 180s 用户点击 + 预热 45s + 测量 30s + 余量 → deadline 300s）----------
 # 报告发现机制：启动前快照既有报告集合，轮询 diff 出新增文件。
 # （-newer mtime 方案废弃：同秒落盘 + stat 粒度不足会漏检，Run #15 实测）
 BEFORE="$(ls "$PLAN_ARTIFACTS" 2>/dev/null | grep -E '^p0-measure-.*\.json$' | sort || true)"
 REPORT_JSON=""
-DEADLINE=$((SECONDS + 120))
+DEADLINE=$((SECONDS + 300))
 while [ $SECONDS -lt $DEADLINE ]; do
     NOW="$(ls "$PLAN_ARTIFACTS" 2>/dev/null | grep -E '^p0-measure-.*\.json$' | sort || true)"
     NEW="$(comm -13 <(printf '%s\n' "$BEFORE") <(printf '%s\n' "$NOW") | head -1)"
@@ -124,7 +127,8 @@ if [ "$RESULT" = "PASS" ]; then
     exit 0
 elif [ "$RESULT" = "WAIT_USER" ]; then
     echo ""
-    echo "等待人工：打开 .app → 设置窗 → 立即授权（C-1）→ 重跑本脚本"
+    echo "等待人工：请在弹出的系统授权窗口点击「允许」后重跑本脚本"
+    echo "（若无弹窗：系统设置 → 隐私与安全性 → 语音识别 检查 Live Subtitles 状态）"
     exit 0  # WAIT_USER 属正常语义不算失败
 else
     exit 1

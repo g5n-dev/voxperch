@@ -204,15 +204,31 @@ pub fn run_measure_and_exit() -> ! {
     println!("bundle={}", is_app_bundle());
 
     // C-1：Speech TCC 授权检查（.app 上下文内合法查询）
-    let auth = crate::asr::system::authorization_status();
+    // NotDetermined → 自动触发系统弹窗（Run #16：用户交互从「开 .app→设置窗→授权→重跑」
+    // 4 步降为「跑脚本→点一次弹窗」；跑一次脚本即完成 C-1 + C-2 + D-1 全部测量）
+    let mut auth = crate::asr::system::authorization_status();
     println!("speech auth: {}", auth.as_str());
+    if auth == crate::asr::system::AuthStatus::NotDetermined {
+        println!("triggering TCC prompt (等待用户在系统弹窗中点击，最长 180s)…");
+        match crate::asr::system::request_authorization_wait(Duration::from_secs(180)) {
+            Ok(a) => auth = a,
+            Err(e) => {
+                // 等待超时或被拒：以最新状态落报告（below 处理）
+                let _ = e;
+                auth = crate::asr::system::authorization_status();
+            }
+        }
+        println!("speech auth after prompt: {}", auth.as_str());
+    }
     report["authStatus"] = auth.as_str().into();
     if auth != crate::asr::system::AuthStatus::Authorized {
         report["result"] = "WAIT_USER".into();
-        report["waitReason"] = format!(
-            "speech-auth-{}: 请打开 .app → 设置窗 → 立即授权（C-1），完成后重跑 scripts/p0-measure.sh",
-            auth.as_str()
-        ).into();
+        let reason = match auth {
+            crate::asr::system::AuthStatus::Denied => "speech-auth-denied: 已被拒绝。请系统设置 → 隐私与安全性 → 语音识别 → 开启 Live Subtitles 后重跑 scripts/p0-measure.sh".to_string(),
+            crate::asr::system::AuthStatus::Restricted => "speech-auth-restricted: 系统策略限制（家长控制/MDM），需解除后重跑".to_string(),
+            _ => "speech-auth-notDetermined: 180s 内未在系统弹窗点击授权，重跑 scripts/p0-measure.sh 再试一次".to_string(),
+        };
+        report["waitReason"] = reason.into();
         write_report_and_exit(&report_dir, &report);
     }
     // zh-CN on-device 能力复核（R9 定论应为 true）
