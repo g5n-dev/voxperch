@@ -91,6 +91,17 @@ fn embedded_load_translate_latency_and_unload() {
     println!("quality: EN→ZH 'Nice to meet you all.' => {zh_out}");
     println!("quality: ZH→EN '很高兴见到大家。' => {en_out}");
 
+    // 4.5 专名高占比场景（Iteration #17 P2 回归）：拉丁专名占主导的正确译文
+    // 不再误触发后验重试——判据已放宽为「有中文即过」；同时锁译文质量（必须含中文）
+    let proper_noun = engine
+        .translate(&req("The iPhone 17 Pro Max and AirPods Pro 3 are now on sale.", "en", "zh"))
+        .unwrap();
+    println!("quality: EN→ZH proper-noun => {proper_noun}");
+    assert!(
+        proper_noun.chars().any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}')),
+        "专名场景译文应含中文：{proper_noun}"
+    );
+
     // 5. 卸载不 panic（权重释放由外部 RSS 观察脚本验证）
     let used = engine.used_tokens();
     println!("used_tokens before drop: {used}");
