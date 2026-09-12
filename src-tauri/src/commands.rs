@@ -1,7 +1,6 @@
 //! #[tauri::command] 控制面（请求-响应）；数据推送一律走 events.rs 事件。
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 
@@ -12,9 +11,7 @@ use crate::events::{
 };
 use crate::history::HistoryStore;
 use crate::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
-use crate::pipeline::{
-    EventSink, Pipeline, TranslateConfig, WATCHDOG_CHECK_INTERVAL, WATCHDOG_STALL_AFTER,
-};
+use crate::pipeline::{EventSink, Pipeline, TranslateConfig, WATCHDOG_CHECK_INTERVAL};
 use crate::state::AppState;
 use crate::translate::embedded::{self, EmbeddedTranslator};
 use crate::translate::ollama::{self, OllamaTranslator};
@@ -320,10 +317,13 @@ fn make_engine_factory_boxed(
     }
 }
 
-/// 供 start_capture 与 supervisor 共用的管道启动逻辑（Pipeline 生命周期管理在 AppState）
+/// 供 start_capture 与 supervisor 共用的管道启动逻辑（Pipeline 生命周期管理在 AppState）；
+/// `inherited_budget`：watchdog 重建时传入旧管道预算余量（Iteration #20 起跨重建
+/// 继承，防重启风暴防护失效）；用户手动启动走默认满额 3。
 fn start_pipeline_locked(
     app: &AppHandle,
     state: &AppState,
+    inherited_budget: Option<u32>,
 ) -> Result<(), String> {
     let kind = state.current_source_kind();
     let mut source = audio::create_source(kind);
@@ -385,13 +385,14 @@ fn start_pipeline_locked(
     let translate_cfg_for_pipeline = translate_cfg.clone();
     let engine_factory = engine_factory
         .unwrap_or_else(|| Box::new(|_e, _s| Err(TranslateError::Cancelled)));
-    match Pipeline::start(
+    match Pipeline::start_with_budget(
         source.as_mut(),
         sink,
         asr,
         translate_cfg_for_pipeline,
         translate_sink,
         engine_factory,
+        inherited_budget.unwrap_or(3),
     ) {
         Ok(p) => {
             *state
@@ -412,71 +413,91 @@ fn start_pipeline_locked(
     }
 }
 
-/// supervisor 巡检（T03.5 watchdog，D8）：Running 态下心跳停滞超阈值且音频帧停滞
+/// supervisor 巡检（T03.5 watchdog，D8；Iteration #20 起决策走 pipeline::watchdog
+/// 纯函数——decide 判停 + patrol 执行）：Running 态下心跳停滞超阈值且音频帧停滞
 /// 超阈值（真实停摆特征——静音场景 tap 仍持续供帧，不会误伤）→ 消耗重启预算后
 /// stop+start 重建管道（含识别器重启与 TCC 状态随 start_session 重查）；
 /// 预算耗尽则停管道置 error 态通知用户。
 /// 启动宽限：uptime < 20s 不判停（嵌入式模型冷加载可达 10s+）。
 fn watchdog_check(app: &AppHandle, state: &AppState) {
+    use crate::pipeline::watchdog::{decide, WatchdogAction, WatchdogInput, WatchdogParams};
     let mut slot = state.pipeline.inner.lock().unwrap_or_else(|e| e.into_inner());
     let Some(p) = slot.as_mut() else { return };
     if !state.is_running() {
         return;
     }
-    let uptime = p.uptime();
-    if uptime < Duration::from_secs(20) {
-        return; // 启动宽限（模型冷加载/ASR 首会话）
-    }
-    let h = p.health();
-    let stalled = h.heartbeat_stalled(WATCHDOG_STALL_AFTER) && h.audio_stalled(WATCHDOG_STALL_AFTER);
-    if !stalled {
-        return;
-    }
-    log::warn!(
-        "watchdog: pipeline stalled (heartbeat {:?}, audio {:?}) — restarting",
-        h.last_heartbeat.map(|t| t.elapsed()),
-        h.last_audio.map(|t| t.elapsed())
-    );
-    if !p.consume_restart_budget() {
-        // 预算耗尽：停管道转 error（不再风暴重启）
-        p.stop();
-        state.set_running(false);
-        drop(slot);
-        log::error!("watchdog: restart budget exhausted, pipeline stopped");
-        let _ = app.emit(
-            EVENT_ERROR,
-            ErrorPayload {
-                code: "pipeline-watchdog-gave-up".into(),
-                user_hint: "字幕管道多次自动恢复失败，已停止。请重新开始捕获或重启应用".into(),
-                detail: None,
-            },
-        );
-        return;
-    }
-    p.stop();
-    state.set_running(false);
-    drop(slot);
-    match start_pipeline_locked(app, state) {
-        Ok(()) => {
+    let running = true; // 上面已确认会话 Running 态
+    let action = {
+        // 先纯决策（不消费预算）：GiveUp/None 分支不需要动管道
+        let input = WatchdogInput {
+            running,
+            uptime: p.uptime(),
+            health: p.health(),
+            restart_budget: p.restart_budget(),
+        };
+        decide(&input, &WatchdogParams::PROD)
+    };
+    match action {
+        WatchdogAction::None => {}
+        WatchdogAction::GiveUp => {
+            log::warn!("watchdog: restart budget exhausted, pipeline stopped");
+            p.stop();
+            state.set_running(false);
+            drop(slot);
             let _ = app.emit(
                 EVENT_ERROR,
                 ErrorPayload {
-                    code: "pipeline-watchdog-restart".into(),
-                    user_hint: "字幕管道已自动恢复".into(),
+                    code: "pipeline-watchdog-gave-up".into(),
+                    user_hint: "字幕管道多次自动恢复失败，已停止。请重新开始捕获或重启应用".into(),
                     detail: None,
                 },
             );
         }
-        Err(e) => {
-            log::error!("watchdog restart failed: {e}");
-            let _ = app.emit(
-                EVENT_ERROR,
-                ErrorPayload {
-                    code: "pipeline-watchdog-restart-failed".into(),
-                    user_hint: "字幕管道自动恢复失败，已停止。请重新开始捕获".into(),
-                    detail: Some(e),
-                },
-            );
+        WatchdogAction::Restart => {
+            log::warn!("watchdog: pipeline stalled — restarting (budget left: {})", p.restart_budget());
+            if !p.consume_restart_budget() {
+                p.stop();
+                state.set_running(false);
+                drop(slot);
+                let _ = app.emit(
+                    EVENT_ERROR,
+                    ErrorPayload {
+                        code: "pipeline-watchdog-gave-up".into(),
+                        user_hint: "字幕管道多次自动恢复失败，已停止。请重新开始捕获或重启应用".into(),
+                        detail: None,
+                    },
+                );
+                return;
+            }
+            // 预算跨重建继承（Iteration #20 根因修复）：新管道带上旧管道余量，
+            // 防持续故障下每次重建预算重置导致 GiveUp 死码、无限重启风暴
+            let inherited = p.restart_budget();
+            p.stop();
+            state.set_running(false);
+            drop(slot);
+            match start_pipeline_locked(app, state, Some(inherited)) {
+                Ok(()) => {
+                    let _ = app.emit(
+                        EVENT_ERROR,
+                        ErrorPayload {
+                            code: "pipeline-watchdog-restart".into(),
+                            user_hint: "字幕管道已自动恢复".into(),
+                            detail: None,
+                        },
+                    );
+                }
+                Err(e) => {
+                    log::error!("watchdog restart failed: {e}");
+                    let _ = app.emit(
+                        EVENT_ERROR,
+                        ErrorPayload {
+                            code: "pipeline-watchdog-restart-failed".into(),
+                            user_hint: "字幕管道自动恢复失败，已停止。请重新开始捕获".into(),
+                            detail: Some(e),
+                        },
+                    );
+                }
+            }
         }
     }
 }
@@ -489,7 +510,7 @@ pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
         return Ok(());
     }
     ensure_supervisor_running(&app);
-    start_pipeline_locked(&app, &state)
+    start_pipeline_locked(&app, &state, None)
 }
 
 /// supervisor 单例（幂等启动；watchdog_check 每 5s 巡检）

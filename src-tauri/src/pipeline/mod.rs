@@ -5,6 +5,7 @@
 
 pub mod backpressure;
 pub mod level;
+pub mod watchdog;
 
 use std::sync::mpsc::TryRecvError;
 use std::sync::{mpsc, Mutex};
@@ -481,11 +482,18 @@ fn run_pipeline(
         }
         // T03.5 修复：心跳统一节奏——不再只在空转分支发射（旧实现持续有声时
         // 永无心跳事件，watchdog 会误判停摆而盲目重启）
+        // Iteration #20 修复：心跳同时写入 health.last_heartbeat——此前只发事件
+        // 不写健康槽，heartbeat_stalled 谓词对 None 恒 false，watchdog 双条件
+        // 永不满足、自动恢复物理失效（2h soak 零重启是"不可能重启"而非"健康"）
         if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
             sink.heartbeat(HeartbeatPayload {
                 ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 audio_seconds: level.audio_seconds(),
             });
+            {
+                let mut h = health.inner.lock().unwrap_or_else(|e| e.into_inner());
+                h.last_heartbeat = Some(Instant::now());
+            }
             last_heartbeat = Instant::now();
         }
         match samples.try_recv() {
@@ -1153,5 +1161,336 @@ mod tests {
         fn subtitle_partial(&self, _p: SubtitlePartialPayload) {}
         fn subtitle_line(&self, _p: SubtitleLinePayload) {}
         fn error(&self, _p: ErrorPayload) {}
+    }
+
+    // ===== Iteration #20 新增：watchdog 故障注入（E-3 自动化）=====
+
+    /// 可远程断流的供帧源：供帧线程持有 stop 信号，故障注入 = 置位信号但
+    /// **不 drop sender**（模拟 tap IO 线程挂起/设备半死——流活着但没帧，
+    /// 与拔设备/内核异常同特征）；恢复 = 重建新源。
+    /// 对比 FakeSource/LongSource 的"自然断流"（sender drop → pipeline 线程
+    /// 正常退出、running=false），半死态管道线程空转在 try_recv Empty 分支
+    /// ——正是 watchdog 要救的场景。
+    struct StallSource {
+        signal: StdArc<AtomicBool>,
+    }
+
+    impl StallSource {
+        fn new() -> Self {
+            Self {
+                signal: StdArc::new(AtomicBool::new(false)),
+            }
+        }
+        /// 故障注入：供帧线程停止发送（sender 仍存活）
+        fn stall(&self) {
+            self.signal.store(true, Ordering::Release);
+        }
+    }
+
+    impl AudioSource for StallSource {
+        fn kind(&self) -> SourceKind {
+            SourceKind::System
+        }
+        fn start(&mut self) -> Result<Capture, AudioError> {
+            let signal = StdArc::clone(&self.signal);
+            let (tx, rx) = mpsc::channel::<Vec<f32>>();
+            thread::spawn(move || {
+                loop {
+                    if signal.load(Ordering::Acquire) {
+                        // 半死：不发送也不 drop，线程挂起持有 sender
+                        loop {
+                            thread::sleep(Duration::from_secs(3600));
+                        }
+                    }
+                    let chunk: Vec<f32> = vec![0.2; TARGET_RATE / 20];
+                    if tx.send(chunk).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(45));
+                }
+            });
+            Ok(Capture {
+                handle: CaptureHandle::new(StdArc::new(AtomicBool::new(false)), || {}),
+                samples: rx,
+            })
+        }
+    }
+
+    /// E-3 主场景（压缩时序 TEST_FAST：判停 3s / 宽限 1s / 心跳 5s→真实间隔不变）：
+    /// 断流注入 → supervisor 模拟循环检测到双停滞 → Restart（重建管道）→
+    /// 新管道健康（心跳恢复 + 帧恢复）→ 稳态不再动作。
+    #[test]
+    fn watchdog_recovers_from_stalled_stream() {
+        use super::watchdog::{decide, WatchdogAction, WatchdogInput, WatchdogParams};
+
+        // Box 装箱（Pipeline::start 接收 Box<dyn EventSink>）
+        #[allow(dead_code)]
+        struct BoxedSink;
+        impl EventSink for BoxedSink {
+            fn audio_level(&self, _p: AudioLevelPayload) {}
+            fn heartbeat(&self, _p: HeartbeatPayload) {}
+            fn subtitle_partial(&self, _p: SubtitlePartialPayload) {}
+            fn subtitle_line(&self, _p: SubtitleLinePayload) {}
+            fn error(&self, _p: ErrorPayload) {}
+        }
+        let translate_sink: StdArc<dyn backpressure::TranslateSink> = StdArc::new(NoopTranslateSink);
+        let noop_factory: backpressure::EngineFactory = Box::new(|_e, _s| {
+            Err(crate::translate::TranslateError::Cancelled)
+        });
+
+        let mut source = StallSource::new();
+        let mut pipeline = Pipeline::start_with_budget(
+            &mut source,
+            Box::new(BoxedSink),
+            None,
+            None,
+            translate_sink.clone(),
+            noop_factory,
+            2,
+        )
+        .expect("pipeline start");
+
+        // 阶段 1：健康期（供帧正常），decide 应 None
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && pipeline.health().last_audio.is_none() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(pipeline.health().last_audio.is_some(), "应已收到音频帧");
+        // 等首个心跳写槽（#20 修复点：心跳必须写 last_heartbeat）
+        let deadline = Instant::now() + Duration::from_secs(HEARTBEAT_INTERVAL.as_secs() + 3);
+        while Instant::now() < deadline && pipeline.health().last_heartbeat.is_none() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            pipeline.health().last_heartbeat.is_some(),
+            "心跳应写入 health.last_heartbeat（Iteration #20 修复验证）"
+        );
+        let input = WatchdogInput {
+            running: true,
+            uptime: pipeline.uptime(),
+            health: pipeline.health(),
+            restart_budget: pipeline.restart_budget(),
+        };
+        assert_eq!(
+            decide(&input, &WatchdogParams::TEST_FAST),
+            WatchdogAction::None,
+            "健康期不应动作"
+        );
+
+        // 阶段 2：故障注入（sender 挂起持有，流半死）
+        source.stall();
+
+        // 阶段 3：supervisor 模拟循环（巡检间隔压缩为 500ms）
+        let params = WatchdogParams::TEST_FAST;
+        let stalled_at = Instant::now();
+        let mut detected: Option<Instant> = None;
+        let mut rebuilt = false;
+        let mut rebuilt_count = 0usize;
+        while Instant::now() < stalled_at + Duration::from_secs(15) {
+            thread::sleep(Duration::from_millis(500));
+            let mut slot_guard = None;
+            // 模拟 supervisor：决策 →（Restart）重建
+            let input = WatchdogInput {
+                running: true,
+                uptime: pipeline.uptime(),
+                health: pipeline.health(),
+                restart_budget: pipeline.restart_budget(),
+            };
+            match decide(&input, &params) {
+                WatchdogAction::None => {}
+                WatchdogAction::Restart => {
+                    detected = Some(Instant::now());
+                    assert!(
+                        pipeline.consume_restart_budget(),
+                        "预算 2 应可消费"
+                    );
+                    // supervisor 重建：新源（旧源已 stall 无法复用）；
+                    // 预算继承（Iteration #20：传余量而非重置——与 commands 层
+                    // start_pipeline_locked(inherited) 语义一致）
+                    let inherited = pipeline.restart_budget();
+                    pipeline.stop();
+                    let mut fresh = StallSource::new();
+                    let translate_sink2: StdArc<dyn backpressure::TranslateSink> =
+                        StdArc::new(NoopTranslateSink);
+                    let noop_factory2: backpressure::EngineFactory = Box::new(|_e, _s| {
+                        Err(crate::translate::TranslateError::Cancelled)
+                    });
+                    let p2 = Pipeline::start_with_budget(
+                        &mut fresh,
+                        Box::new(BoxedSink),
+                        None,
+                        None,
+                        translate_sink2,
+                        noop_factory2,
+                        inherited,
+                    )
+                    .expect("rebuild");
+                    // 新旧管道换位：旧 Pipeline 已 stop，用新管道接替变量
+                    slot_guard = Some(p2);
+                    rebuilt = true;
+                    rebuilt_count += 1;
+                }
+                WatchdogAction::GiveUp => panic!("预算未耗尽不应 GiveUp"),
+            }
+            if let Some(p2) = slot_guard.take() {
+                // 等待新管道健康后再交接（避免 uptime 清零导致后续 decide 走宽限）
+                let deadline = Instant::now() + Duration::from_secs(HEARTBEAT_INTERVAL.as_secs() + 3);
+                while Instant::now() < deadline && p2.health().last_heartbeat.is_none() {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                pipeline = p2;
+            }
+            if rebuilt {
+                break; // 重建完成即本场景通过（稳态见下一测试）
+            }
+        }
+        let detected =
+            detected.expect("15s 内应检测到停摆并执行 Restart（E-3 验收口径）");
+        let recover_secs = detected.duration_since(stalled_at).as_secs_f64();
+        // 检测时序：判停 3s + 巡检粒度 500ms + 供帧中断感知余量 → <6s
+        assert!(
+            recover_secs < 6.0,
+            "断流→Restart 应 <6s（TEST_FAST 参数）：{recover_secs:.2}s"
+        );
+        assert!(rebuilt);
+        assert_eq!(rebuilt_count, 1);
+
+        // 阶段 4：重建后健康恢复——新管道心跳/帧恢复，decide 回 None
+        let deadline = Instant::now() + Duration::from_secs(HEARTBEAT_INTERVAL.as_secs() + 3);
+        while Instant::now() < deadline && pipeline.health().last_heartbeat.is_none() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let h = pipeline.health();
+        assert!(h.last_heartbeat.is_some(), "重建后心跳应恢复");
+        assert!(h.last_audio.is_some(), "重建后音频帧应恢复");
+        let input = WatchdogInput {
+            running: true,
+            uptime: pipeline.uptime(),
+            health: pipeline.health(),
+            restart_budget: pipeline.restart_budget(),
+        };
+        assert_eq!(
+            decide(&input, &params),
+            WatchdogAction::None,
+            "重建健康后不应再动作"
+        );
+
+        pipeline.stop();
+    }
+
+    /// E-3 补充：预算耗尽 → GiveUp 路径（持续故障下 3 次重启烧完预算后停摆上报）
+    #[test]
+    fn watchdog_gives_up_after_budget_exhausted() {
+        use super::watchdog::{decide, WatchdogAction, WatchdogInput, WatchdogParams};
+
+        struct BoxedSink;
+        impl EventSink for BoxedSink {
+            fn audio_level(&self, _p: AudioLevelPayload) {}
+            fn heartbeat(&self, _p: HeartbeatPayload) {}
+            fn subtitle_partial(&self, _p: SubtitlePartialPayload) {}
+            fn subtitle_line(&self, _p: SubtitleLinePayload) {}
+            fn error(&self, _p: ErrorPayload) {}
+        }
+
+        let translate_sink: StdArc<dyn backpressure::TranslateSink> = StdArc::new(NoopTranslateSink);
+        let noop_factory: backpressure::EngineFactory = Box::new(|_e, _s| {
+            Err(crate::translate::TranslateError::Cancelled)
+        });
+
+        // 持续故障源：启动即供帧 1s 后永久半死（每次重建都一样）
+        struct AlwaysStallSource;
+        impl AudioSource for AlwaysStallSource {
+            fn kind(&self) -> SourceKind {
+                SourceKind::System
+            }
+            fn start(&mut self) -> Result<Capture, AudioError> {
+                let (tx, rx) = mpsc::channel::<Vec<f32>>();
+                thread::spawn(move || {
+                    // 先正常供帧 ~1.2s（跑过宽限 1s），然后挂起持有 sender
+                    for _ in 0..24 {
+                        let chunk: Vec<f32> = vec![0.2; TARGET_RATE / 20];
+                        if tx.send(chunk).is_err() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    loop {
+                        thread::sleep(Duration::from_secs(3600));
+                    }
+                });
+                Ok(Capture {
+                    handle: CaptureHandle::new(StdArc::new(AtomicBool::new(false)), || {}),
+                    samples: rx,
+                })
+            }
+        }
+
+        let mut source = AlwaysStallSource;
+        let mut pipeline = Pipeline::start_with_budget(
+            &mut source,
+            Box::new(BoxedSink),
+            None,
+            None,
+            translate_sink,
+            noop_factory,
+            2,
+        )
+        .expect("pipeline start");
+
+        // supervisor 模拟循环：跑完整生命周期直到停摆
+        let params = WatchdogParams::TEST_FAST;
+        let started = Instant::now();
+        let mut restarts = 0u32;
+        let mut gave_up_at: Option<Instant> = None;
+        while Instant::now() < started + Duration::from_secs(120) {
+            thread::sleep(Duration::from_millis(500));
+            let input = WatchdogInput {
+                running: true,
+                uptime: pipeline.uptime(),
+                health: pipeline.health(),
+                restart_budget: pipeline.restart_budget(),
+            };
+            match decide(&input, &params) {
+                WatchdogAction::None => {}
+                WatchdogAction::Restart => {
+                    assert!(pipeline.consume_restart_budget());
+                    // 预算继承（Iteration #20 根因修复验证：不重置才能走到 GiveUp）
+                    let inherited = pipeline.restart_budget();
+                    pipeline.stop();
+                    let translate_sink2: StdArc<dyn backpressure::TranslateSink> =
+                        StdArc::new(NoopTranslateSink);
+                    let noop_factory2: backpressure::EngineFactory = Box::new(|_e, _s| {
+                        Err(crate::translate::TranslateError::Cancelled)
+                    });
+                    let mut fresh = AlwaysStallSource;
+                    pipeline = Pipeline::start_with_budget(
+                        &mut fresh,
+                        Box::new(BoxedSink),
+                        None,
+                        None,
+                        translate_sink2,
+                        noop_factory2,
+                        inherited,
+                    )
+                    .expect("rebuild");
+                    restarts += 1;
+                }
+                WatchdogAction::GiveUp => {
+                    pipeline.stop();
+                    gave_up_at = Some(Instant::now());
+                    break;
+                }
+            }
+        }
+
+        let gave_up_at = gave_up_at.expect("持续故障下最终应 GiveUp（预算防风暴语义）");
+        // 时序：每次重启周期 ≈ 宽限 1s + 判停 3s + 巡检粒度，2 档预算 → ~2 周期
+        let total = gave_up_at.duration_since(started).as_secs_f64();
+        assert!(restarts >= 2, "应至少经历 2 次重启才耗尽预算：{restarts}");
+        assert!(
+            total < 60.0,
+            "TEST_FAST 参数下完整故障生命周期应 <60s：{total:.1}s（restarts={restarts}）"
+        );
+        assert!(!pipeline.is_running(), "GiveUp 后管道应已停止");
     }
 }
