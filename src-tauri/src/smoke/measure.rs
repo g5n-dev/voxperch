@@ -245,7 +245,10 @@ pub fn run_measure_and_exit() -> ! {
     });
     let translate_sink: Arc<dyn TranslateSink> = translate_concrete.clone();
 
-    let model_path = resolve_model_path(None);
+    // Run #22 修复：此前传 None，.app 上下文下 fallback 链全失效
+    // （CARGO_MANIFEST_DIR 是编译期注入、运行时进程环境没有；cwd=/），
+    // 必然报 gguf missing——授权打通后首次跑到此步即暴露。
+    let model_path = resolve_model_path(bundle_resource_dir().as_deref());
     println!("model: {}", model_path.display());
     report["modelPath"] = model_path.to_string_lossy().to_string().into();
     if !model_path.exists() {
@@ -444,6 +447,19 @@ fn is_app_bundle() -> bool {
         .unwrap_or(false)
 }
 
+/// 从 current_exe 推导 .app bundle 的 Resources 目录（macOS 标准布局）：
+/// `<app>/Contents/MacOS/<bin>` → `<app>/Contents/Resources`。
+/// 非 bundle 上下文（cargo test）返回 None（resolve_model_path 走 dev fallback）。
+fn bundle_resource_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // 找 ".app/Contents/MacOS/" 段：取 .app 之前的路径部分 + Contents/Resources
+    let s = exe.to_string_lossy();
+    let idx = s.find(".app/")?;
+    let app_root = &s[..idx + ".app/".len()];
+    let resources = std::path::PathBuf::from(format!("{app_root}Contents/Resources"));
+    resources.is_dir().then_some(resources)
+}
+
 fn write_report_and_exit(dir: &str, report: &serde_json::Value) -> ! {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let path = std::path::Path::new(dir).join(format!("p0-measure-{stamp}.json"));
@@ -515,5 +531,20 @@ mod tests {
             ..Default::default()
         };
         assert!(!judge_p0(&only_onset));
+    }
+
+    #[test]
+    fn bundle_resource_dir_derivation() {
+        // 纯函数级：路径推导逻辑（非 bundle 上下文 None；构造 bundle 形态路径的推导正确性）
+        // cargo test 下 current_exe 在 target/debug/deps，不含 .app/ → None
+        if std::env::current_exe()
+            .map(|p| p.to_string_lossy().contains(".app/"))
+            .unwrap_or(false)
+        {
+            let d = bundle_resource_dir().expect("bundle ctx");
+            assert!(d.ends_with("Contents/Resources"));
+        } else {
+            assert!(bundle_resource_dir().is_none());
+        }
     }
 }

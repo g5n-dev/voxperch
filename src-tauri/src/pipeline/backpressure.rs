@@ -24,6 +24,11 @@ use crate::translate::{EngineKind, TranslateError, TranslationRequest, Translato
 pub const QUEUE_DEPTH: usize = 2;
 /// 单句超时（D6）
 pub const TRANSLATE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// 新引擎**首任务**超时（Run #22 冷启动修复）：embedded 冷加载（GGUF 读盘 +
+/// Metal pipeline 编译）实测 ~10.5s ≫ 2.5s 常规超时——懒加载时代首句必超时、
+/// respawn 重付加载成本连锁丢弃（Iteration #5 压测 12/15 回填的 3 句丢失根因）。
+/// 15s 覆盖冷加载（10.5s 实测 + 4.5s 余量），仅作用于新引擎线程的第一个任务。
+pub const ENGINE_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 超时后重试次数
 const MAX_RETRY: u32 = 1;
 /// 连续超时阈值：达到后进入降级
@@ -189,7 +194,18 @@ fn run_scheduler<T, F>(
     let mut degraded = false;
     let mut last_probe = Instant::now();
     let mut engine_tx: Option<mpsc::Sender<EngineJob>> = None;
+    let mut engine_init_rx: Option<mpsc::Receiver<EngineInitEvent>> = None;
+    // Run #22 冷启动修复：引擎线程启动即急切构建（eager init）——GGUF 加载/Metal
+    // 编译在 dispatcher 构造后立刻开始，不等首句；首个任务仍可能撞上未完成的
+    // init（表为 init_pending，用 ENGINE_INIT_TIMEOUT 宽限超时）。
+    let mut init_pending = true;
     let mut init_err_reported = false;
+
+    // 急切启动引擎线程（冷加载前置；失败不致命——首句会走 respawn 路径重试）
+    if let Some((tx, init_rx)) = spawn_engine_thread::<T, F>(engine_factory.clone()) {
+        engine_tx = Some(tx);
+        engine_init_rx = Some(init_rx);
+    }
 
     'outer: loop {
         // 取下一句。所有请求统一收敛进 queue 并维持有界（深 QUEUE_DEPTH 丢最旧）：
@@ -257,10 +273,14 @@ fn run_scheduler<T, F>(
             last_probe = Instant::now();
         }
 
-        // 引擎线程懒启动（首次请求）
+        // 引擎线程懒启动（兜底：急切启动失败/历史路径——首任务时再试）
         if engine_tx.is_none() {
             match spawn_engine_thread::<T, F>(engine_factory.clone()) {
-                Some(tx) => engine_tx = Some(tx),
+                Some((tx, init_rx)) => {
+                    engine_tx = Some(tx);
+                    engine_init_rx = Some(init_rx);
+                    init_pending = true;
+                }
                 None => {
                     // 线程 spawn 失败（系统级罕见）：报错一次，本句丢弃
                     if !init_err_reported {
@@ -281,9 +301,11 @@ fn run_scheduler<T, F>(
             }
         }
 
-        // 翻译：发送 → 回复通道等待（超时弃引擎重建 + 重试一次）
+        // 翻译：发送 → 回复通道等待（超时弃引擎重建 + 重试一次）。
+        // Run #22 冷启动语义：ENGINE_INIT_TIMEOUT 宽限**只覆盖 init 阶段**——
+        // init Ready 事件一旦到达（或本任务完成），后续等待立即回归常规超时。
         let mut attempt: u32 = 0;
-        let outcome: Result<String, TranslateError> = loop {
+        let outcome: Result<String, TranslateError> = 'attempts: loop {
             attempt += 1;
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let send_result = engine_tx
@@ -294,36 +316,75 @@ fn run_scheduler<T, F>(
                     reply_tx,
                 });
             if send_result.is_err() {
-                // 引擎线程已退出（上次 init 失败 break）→ 重建后重发
+                // 引擎线程已退出（上次 init 失败）→ 重建后重发
                 match spawn_engine_thread::<T, F>(engine_factory.clone()) {
-                    Some(tx) => {
+                    Some((tx, init_rx)) => {
                         engine_tx = Some(tx);
+                        engine_init_rx = Some(init_rx);
+                        init_pending = true;
                         continue;
                     }
-                    None => break Err(TranslateError::EmbeddedInit("engine respawn failed".into())),
+                    None => break 'attempts Err(TranslateError::EmbeddedInit("engine respawn failed".into())),
                 }
             }
-            match reply_rx.recv_timeout(engine.timeout()) {
-                Ok(r) => break r,
-                Err(_) => {
-                    // 超时：弃用当前引擎（drop 发送端 → 旧线程跑完自然退出释放权重），
-                    // 重试预算内重建新引擎重发；预算耗尽判 Timeout
-                    engine_tx.take();
-                    if attempt <= MAX_RETRY {
-                        match spawn_engine_thread::<T, F>(engine_factory.clone()) {
-                            Some(tx) => {
-                                engine_tx = Some(tx);
-                                log::warn!(
-                                    "translate timeout (attempt {attempt}), respawn engine and retry"
-                                );
-                                continue;
+            // 分段等待：init 未决 → 200ms 粒度轮询（收 reply 或收 init 事件）；
+            // init Ready 后 → 常规超时一次性等 reply。
+            let init_deadline = Instant::now() + ENGINE_INIT_TIMEOUT;
+            loop {
+                let wait = if init_pending {
+                    init_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(200))
+                } else {
+                    engine.timeout()
+                };
+                match reply_rx.recv_timeout(wait) {
+                    Ok(r) => {
+                        // 任务完成 = 引擎必然已就绪；后续句回归常规超时
+                        init_pending = false;
+                        break 'attempts r;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !init_pending {
+                            // 常规超时（引擎已 ready，本句就是慢）
+                            break;
+                        }
+                        match engine_init_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                            Some(EngineInitEvent::Ready) => {
+                                // init 完成：本任务可能仍在跑，给常规超时收尾
+                                init_pending = false;
                             }
-                            None => break Err(TranslateError::Timeout),
+                            Some(EngineInitEvent::Failed(d)) => {
+                                engine_tx.take();
+                                engine_init_rx.take();
+                                break 'attempts Err(TranslateError::EmbeddedInit(d));
+                            }
+                            None if Instant::now() >= init_deadline => break,
+                            None => {} // init 仍未决：继续短轮询
                         }
                     }
-                    break Err(TranslateError::Timeout);
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
+            // 超时/断连：弃用当前引擎（drop 发送端 → 旧线程跑完自然退出释放权重），
+            // 重试预算内重建新引擎重发；预算耗尽判 Timeout
+            engine_tx.take();
+            engine_init_rx.take();
+            if attempt <= MAX_RETRY {
+                match spawn_engine_thread::<T, F>(engine_factory.clone()) {
+                    Some((tx, init_rx)) => {
+                        engine_tx = Some(tx);
+                        engine_init_rx = Some(init_rx);
+                        init_pending = true;
+                        log::warn!(
+                            "translate timeout (attempt {attempt}), respawn engine and retry"
+                        );
+                        continue;
+                    }
+                    None => break 'attempts Err(TranslateError::Timeout),
+                }
+            }
+            break 'attempts Err(TranslateError::Timeout);
         };
 
         match outcome {
@@ -354,8 +415,10 @@ fn run_scheduler<T, F>(
                 });
             }
             Err(TranslateError::EmbeddedInit(d)) => {
-                // 引擎线程 init 失败已退出（engine_tx 失效）：报错一次；本句丢弃
+                // 引擎线程 init 失败已退出（engine_tx 失效）：报错一次；本句丢弃；
+                // 下句走 send 失败 → respawn 路径重建重试（模型修复后自愈）
                 engine_tx.take();
+                engine_init_rx.take();
                 if !init_err_reported {
                     init_err_reported = true;
                     let _ = ev_tx.send(WorkerEvent::Error(ErrorPayload {
@@ -388,35 +451,49 @@ fn run_scheduler<T, F>(
     drop(engine_tx);
 }
 
-/// spawn 引擎线程：首个任务时懒构建引擎；每任务结果经 reply 通道回调度线程；
-/// init 失败回 Err 并退出线程；断流退出时 drop 引擎（权重释放）。
-fn spawn_engine_thread<T, F>(engine_factory: F) -> Option<mpsc::Sender<EngineJob>>
+/// 引擎 init 结果事件（eager init 异步回报给调度线程）
+enum EngineInitEvent {
+    Ready,
+    Failed(String),
+}
+
+/// spawn 引擎线程：**启动即急切构建引擎**（Run #22：冷加载前置，不等首任务；
+/// GGUF+Metal 编译 ~10.5s 与字幕流解耦）；init 结果经 init 通道异步回报；
+/// init 失败时排空在途任务（如实回 Err，不等超时）后退出线程。
+fn spawn_engine_thread<T, F>(
+    engine_factory: F,
+) -> Option<(mpsc::Sender<EngineJob>, mpsc::Receiver<EngineInitEvent>)>
 where
     T: Translator + Send + 'static,
     F: FnOnce() -> Result<T, TranslateError> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<EngineJob>();
+    let (init_tx, init_rx) = mpsc::channel::<EngineInitEvent>();
     let handle = thread::Builder::new()
         .name("ls-translate-engine".into())
         .spawn(move || {
-            let mut engine: Option<T> = None;
-            let mut factory = Some(engine_factory);
+            // eager init：线程启动立刻构建（若构建完成前任务已到，任务在引擎线程
+            // 排队等构建完成——调度层以 ENGINE_INIT_TIMEOUT 宽限覆盖）
+            let mut engine: T = match (engine_factory)() {
+                Ok(e) => {
+                    let _ = init_tx.send(EngineInitEvent::Ready);
+                    log::info!("translate engine ready (eager)");
+                    e
+                }
+                Err(err) => {
+                    let _ = init_tx.send(EngineInitEvent::Failed(err.to_string()));
+                    // 已入队未处理的任务如实回错（EmbeddedInit 路径），不等超时
+                    while let Ok(job) = rx.try_recv() {
+                        let _ = job.reply_tx.send(Err(TranslateError::EmbeddedInit(
+                            err.to_string(),
+                        )));
+                    }
+                    return;
+                }
+            };
             loop {
                 let Ok(job) = rx.recv() else { break };
-                if engine.is_none() {
-                    match (factory.take().expect("factory only used once"))() {
-                        Ok(e) => {
-                            log::info!("translate engine ready");
-                            engine = Some(e);
-                        }
-                        Err(e) => {
-                            // 回传错误并退出线程（调度层报错一次；后续句重建再试）
-                            let _ = job.reply_tx.send(Err(e));
-                            break;
-                        }
-                    }
-                }
-                let result = engine.as_mut().expect("engine ready").translate(&job.request);
+                let result = engine.translate(&job.request);
                 // 迟到结果（调度侧已超时关闭回复通道）：send 失败自然丢弃，不重复回填
                 let _ = job.reply_tx.send(result);
             }
@@ -424,7 +501,7 @@ where
             drop(engine);
         });
     match handle {
-        Ok(_) => Some(tx),
+        Ok(_) => Some((tx, init_rx)),
         Err(e) => {
             log::error!("spawn engine thread failed: {e}");
             None
@@ -547,13 +624,43 @@ mod tests {
     }
 
     #[test]
-    fn slow_engine_times_out_degrades_and_recovers() {
+    fn cold_init_grace_and_slow_translate_times_out() {
+        // Run #22 冷启动语义双面验证：
+        // 面 1（init 慢、翻译快——真实冷加载形态）：工厂 sleep 6s 模拟 GGUF 读盘 +
+        //   Metal 编译；旧懒加载代码首句 2.5s 必超时；新语义 deadline = init 完成
+        //   时刻 + 常规超时 → 首句 ~6s 成功回填
         let s = sink();
-        // 慢引擎（首轮 6s > 2.5s 超时 × 2 次尝试）→ 超时；3 句后降级；
-        // 之后引擎快了（AtomicUsize 控制）——简化：全程慢，验证降级 + 丢弃即可
         let mut d = TranslateDispatcher::start(
             EngineKind::Embedded,
             Arc::clone(&s) as Arc<dyn TranslateSink>,
+            || {
+                std::thread::sleep(Duration::from_millis(6000)); // 模拟冷加载
+                Ok(crate::translate::tests_support::EchoTranslator {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    delay: Duration::from_millis(5),
+                })
+            },
+        );
+        d.enqueue(req("cold-0"));
+        d.enqueue(req("cold-1"));
+        assert!(
+            wait_for(|| s.updated.lock().unwrap().len() >= 2, 20),
+            "冷加载 6s 后两句都应回填（init 宽限救回首句）：{}",
+            s.updated.lock().unwrap().len()
+        );
+        assert!(
+            s.drops.lock().unwrap().is_empty(),
+            "冷启动不应丢句：{:?}",
+            s.drops.lock().unwrap()
+        );
+        d.stop();
+
+        // 面 2（init 快、翻译慢——真慢引擎）：6s/句 > 2.5s，首句也不该被 init 宽限
+        //   掩盖（宽限只覆盖 init 阶段）；3 句超时 → 降级事件
+        let s2 = sink();
+        let mut d2 = TranslateDispatcher::start(
+            EngineKind::Embedded,
+            Arc::clone(&s2) as Arc<dyn TranslateSink>,
             || {
                 Ok(crate::translate::tests_support::EchoTranslator {
                     calls: Arc::new(AtomicUsize::new(0)),
@@ -562,27 +669,28 @@ mod tests {
             },
         );
         for i in 0..3 {
-            d.enqueue(req(&format!("t{i}")));
+            d2.enqueue(req(&format!("t{i}")));
             std::thread::sleep(Duration::from_millis(100));
         }
-        // 每句 2 次尝试 × 2.5s = ≤5.5s（重试引擎 spawn 不占等待），3 句 ≤ ~17s
         assert!(
-            wait_for(|| s.drops.lock().unwrap().len() >= 3, 40),
-            "应 3 句全部超时丢弃，实际 {}",
-            s.drops.lock().unwrap().len()
+            wait_for(|| s2.drops.lock().unwrap().len() >= 3, 60),
+            "真慢引擎应全部超时丢弃：drops={}",
+            s2.drops.lock().unwrap().len()
         );
-        assert_eq!(s.updated.lock().unwrap().len(), 0, "慢引擎不应有回填");
+        assert_eq!(s2.updated.lock().unwrap().len(), 0, "慢引擎不应有回填");
         assert!(
-            s.errors.load(Ordering::Relaxed) >= 1,
+            s2.errors.load(Ordering::Relaxed) >= 1,
             "连续超时应触发降级事件"
         );
-        d.stop();
+        d2.stop();
     }
 
     #[test]
     fn engine_init_failure_reports_once_and_recovers() {
         let s = sink();
-        // 工厂：第一次失败，之后成功（模拟模型文件修复）
+        // 工厂：第一次失败（eager init 在 dispatcher 启动时就烧掉这次失败），
+        // 之后成功（模拟模型文件修复）。首句撞上 init 失败 → EmbeddedInit 路径
+        // 报错一次 + 丢弃；下句 respawn 重建成功回填。
         let fail = Arc::new(AtomicUsize::new(0));
         let f2 = Arc::clone(&fail);
         let mut d = TranslateDispatcher::start(
@@ -609,6 +717,10 @@ mod tests {
         assert!(
             s.drops.lock().unwrap().iter().any(|id| id == "a"),
             "首句应因 init 失败丢弃"
+        );
+        assert!(
+            s.errors.load(Ordering::Relaxed) >= 1,
+            "init 失败应报错（translate-embedded-init）"
         );
         d.stop();
     }
