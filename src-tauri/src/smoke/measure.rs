@@ -190,8 +190,14 @@ fn write_speech_audio() -> std::io::Result<(std::path::PathBuf, &'static str)> {
 
 /// 入口（lib.rs run() 在 Builder 之前调用）。永不返回：报告落盘后 _exit。
 pub fn run_measure_and_exit() -> ! {
+    // 默认报告目录：编译期由 crate 位置推导（src-tauri/../.smoke-artifacts），
+    // 不再写死绝对路径——仓库搬家（如 Her/ → workplace/voxperch/）后仍可用。
+    // 实际使用时 scripts/p0-measure.sh 总会显式传 VP_SMOKE_REPORT_DIR。
     let report_dir = std::env::var("VP_SMOKE_REPORT_DIR").unwrap_or_else(|_| {
-        "/Users/frank/workplace/Her/voxperch-plan/artifacts".to_string()
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.smoke-artifacts")
+            .to_string_lossy()
+            .into_owned()
     });
     let started = chrono::Utc::now();
     let mut report = serde_json::json!({
