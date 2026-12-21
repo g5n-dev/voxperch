@@ -1,3 +1,9 @@
+import type { KeywordEffect } from "./composables/captionKeywords";
+import type { CaptionStyle, LetteringByStyle } from "./captions";
+export type { CaptionStyle } from "./captions";
+import { defaultWater, type WaterStyle, type WaterMode } from "./effects/water";
+import type { SceneId } from "./composables/sceneMatcher";
+export type SceneMode = "auto" | "plain" | SceneId | WaterMode;
 // 共享类型：与 src-tauri/src/events.rs 的事件 payload 一一对应（serde 强类型）。
 // T01 阶段 audio/subtitle 事件仅定义类型与 mock 驱动，Rust 侧 T02/T02.5 起真实推送。
 
@@ -8,10 +14,23 @@ export type SessionState = "idle" | "starting" | "running" | "paused" | "error";
 export type AudioSourceKind = "system" | "mic";
 
 /** 识别模式档位（architecture 1.3）：system-auto 默认 / system-ondevice 仅本机+语言校验 / whisper（M2） */
-export type AsrMode = "system-auto" | "system-ondevice" | "whisper";
+export type AsrMode = "system-auto" | "system-ondevice" | "whisper" | "service";
+export const whisperNames = {
+  tiny: "Tiny",
+  base: "Base",
+  small: "Small",
+  medium: "Medium",
+  largev3turbo: "Large v3 Turbo",
+} as const;
+export type WhisperModel = keyof typeof whisperNames;
+export interface AudioService {
+  id: string;
+  endpoint: string;
+  model: string;
+}
 
-/** 翻译引擎档位（v0.3）：embedded 默认内置 1.5b / ollama 增强档 / cloud 云翻译（P2 显式开关，仅发文本）/ off 关闭（ASR-only） */
-export type TranslateEngine = "off" | "embedded" | "ollama" | "cloud";
+/** 翻译引擎。Apple Translation 默认在本机翻译。 */
+export type TranslateEngine = "apple" | "off" | "embedded" | "ollama" | "cloud";
 
 /** 目标语言 */
 export type TargetLang = "zh" | "en" | "ja";
@@ -37,9 +56,23 @@ export interface PartialLine {
 }
 
 /** 用户设置（tauri-plugin-store 持久化，key: settings.json） */
+
 export interface AppSettings {
+  sceneMode: SceneMode;
+  water: WaterStyle;
+  captionStyle: CaptionStyle;
+  captionLettering: LetteringByStyle;
+  keywordEffect: KeywordEffect;
+  keywords: string[];
+  fadeSeconds: number;
+  sourceLocale: string;
   audioSource: AudioSourceKind;
   asrMode: AsrMode;
+  whisperModel: WhisperModel;
+  ollamaModel: string;
+  cloudModel: string;
+  audioEndpoint: string;
+  audioModel: string;
   translateEnabled: boolean;
   translateEngine: TranslateEngine;
   targetLang: TargetLang;
@@ -50,10 +83,23 @@ export interface AppSettings {
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  sceneMode: "orbit",
+  water: defaultWater,
+  sourceLocale: "en-US",
+  captionStyle: "ice",
+  captionLettering: {},
+  keywordEffect: "gentle",
+  keywords: [],
+  fadeSeconds: 5,
   audioSource: "system",
-  asrMode: "system-auto",
+  asrMode: "system-ondevice",
+  whisperModel: "base",
+  ollamaModel: "qwen2.5:3b",
+  cloudModel: "gpt-4o-mini",
+  audioEndpoint: "",
+  audioModel: "whisper-1",
   translateEnabled: true,
-  translateEngine: "embedded",
+  translateEngine: "apple",
   targetLang: "zh",
   fontSize: 28,
   displayMode: "bilingual",

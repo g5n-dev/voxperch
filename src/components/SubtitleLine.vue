@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import CaptionWords from "./CaptionWords.vue";
 import type { DisplayMode } from "@/types";
 
 /**
@@ -10,7 +11,7 @@ import type { DisplayMode } from "@/types";
  */
 const props = withDefaults(
   defineProps<{
-    line: { sourceText: string; translatedText?: string };
+    line: { id?: string; sourceText: string; translatedText?: string };
     fontSize?: string;
     displayMode?: DisplayMode;
   }>(),
@@ -20,9 +21,8 @@ const props = withDefaults(
   },
 );
 
-const showSource = computed(
-  () => props.displayMode === "source" || props.displayMode === "bilingual",
-);
+defineEmits<{ reflow: [] }>();
+const showSource = computed(() => props.displayMode === "source" || props.displayMode === "bilingual");
 /** 仅译文模式下译文未回填时回落原文（避免空白行闪烁） */
 const showTranslation = computed(() => {
   if (props.displayMode === "source") return false;
@@ -37,19 +37,22 @@ const fallbackSourceInTranslationOnly = computed(
 
 <template>
   <div class="final-line leading-snug" :style="{ fontSize }" data-testid="subtitle-line">
-    <div v-if="showSource">{{ line.sourceText }}</div>
-    <div
-      v-if="showTranslation && line.translatedText"
-      class="translated-line mt-0.5"
-      :style="{ fontSize: `calc(${fontSize} * 0.72)` }"
-    >
-      {{ line.translatedText }}
+    <div v-if="showSource" :class="{ original: showTranslation && line.translatedText }">
+      <CaptionWords
+        @reflow="$emit('reflow')"
+        :text="line.sourceText"
+        :line-id="line.id || ''"
+        :muted="showTranslation && !!line.translatedText"
+      />
     </div>
-    <div
-      v-else-if="fallbackSourceInTranslationOnly"
-      class="final-line opacity-50"
-    >
-      {{ line.sourceText }}<span class="translated-line">（翻译中…）</span>
+    <div v-if="showTranslation && line.translatedText" class="translated-line mt-0.5">
+      <CaptionWords @reflow="$emit('reflow')" :text="line.translatedText" :line-id="line.id || ''" />
+    </div>
+    <div v-else-if="fallbackSourceInTranslationOnly" class="final-line opacity-50">
+      <CaptionWords @reflow="$emit('reflow')" :text="line.sourceText" :line-id="line.id || ''" /><span
+        class="translated-line"
+        >（翻译中…）</span
+      >
     </div>
   </div>
 </template>

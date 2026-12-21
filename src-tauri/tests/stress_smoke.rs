@@ -23,12 +23,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use live_subtitles_lib::audio::{create_source, SourceKind};
-use live_subtitles_lib::events::{AudioLevelPayload, HeartbeatPayload};
-use live_subtitles_lib::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
-use live_subtitles_lib::pipeline::{EventSink, Pipeline, TranslateConfig};
-use live_subtitles_lib::translate::embedded::{resolve_model_path, EmbeddedTranslator};
-use live_subtitles_lib::translate::EngineKind;
+use voxperch_lib::audio::{create_source, SourceKind};
+use voxperch_lib::events::{AudioLevelPayload, HeartbeatPayload};
+use voxperch_lib::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
+use voxperch_lib::pipeline::{EventSink, Pipeline, TranslateConfig};
+use voxperch_lib::translate::embedded::{resolve_model_path, EmbeddedTranslator};
+use voxperch_lib::translate::EngineKind;
 
 struct StressSink {
     levels: AtomicU64,
@@ -46,9 +46,9 @@ impl EventSink for StressSink {
         self.beats.fetch_add(1, Ordering::Relaxed);
         self.beat_times.lock().unwrap().push(Instant::now());
     }
-    fn subtitle_partial(&self, _p: live_subtitles_lib::events::SubtitlePartialPayload) {}
-    fn subtitle_line(&self, _p: live_subtitles_lib::events::SubtitleLinePayload) {}
-    fn error(&self, _p: live_subtitles_lib::events::ErrorPayload) {
+    fn subtitle_partial(&self, _p: voxperch_lib::events::SubtitlePartialPayload) {}
+    fn subtitle_line(&self, _p: voxperch_lib::events::SubtitleLinePayload) {}
+    fn error(&self, _p: voxperch_lib::events::ErrorPayload) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -69,11 +69,11 @@ struct CollectTranslate {
 }
 
 impl TranslateSink for CollectTranslate {
-    fn subtitle_updated(&self, p: live_subtitles_lib::events::SubtitleUpdatedPayload) {
+    fn subtitle_updated(&self, p: voxperch_lib::events::SubtitleUpdatedPayload) {
         // 耗时由测试侧测量（send→回填），这里只记 id
         self.updated.lock().unwrap().push((p.id, 0.0));
     }
-    fn error(&self, _p: live_subtitles_lib::events::ErrorPayload) {}
+    fn error(&self, _p: voxperch_lib::events::ErrorPayload) {}
     fn dropped(&self, _id: &str, _reason: &str) {}
 }
 
@@ -148,7 +148,7 @@ fn write_silent_wav() -> std::io::Result<std::path::PathBuf> {
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_len.to_le_bytes());
     buf.resize(44 + data_len as usize, 0);
-    let path = std::env::temp_dir().join("live-subtitles-stress-silent.wav");
+    let path = std::env::temp_dir().join("voxperch-stress-silent.wav");
     std::fs::write(&path, &buf)?;
     Ok(path)
 }
@@ -205,13 +205,13 @@ fn stress_slice_bilingual() {
         fn heartbeat(&self, p: HeartbeatPayload) {
             self.0.heartbeat(p)
         }
-        fn subtitle_partial(&self, p: live_subtitles_lib::events::SubtitlePartialPayload) {
+        fn subtitle_partial(&self, p: voxperch_lib::events::SubtitlePartialPayload) {
             self.0.subtitle_partial(p)
         }
-        fn subtitle_line(&self, p: live_subtitles_lib::events::SubtitleLinePayload) {
+        fn subtitle_line(&self, p: voxperch_lib::events::SubtitleLinePayload) {
             self.0.subtitle_line(p)
         }
-        fn error(&self, p: live_subtitles_lib::events::ErrorPayload) {
+        fn error(&self, p: voxperch_lib::events::ErrorPayload) {
             self.0.error(p)
         }
     }
@@ -224,7 +224,7 @@ fn stress_slice_bilingual() {
     println!("model: {}", model_path.display());
 
     let mp = model_path.clone();
-    let factory: live_subtitles_lib::pipeline::backpressure::EngineFactory =
+    let factory: voxperch_lib::pipeline::backpressure::EngineFactory =
         Box::new(move |_kind, sink| {
             Ok(TranslateDispatcher::start(EngineKind::Embedded, sink, move || {
                 EmbeddedTranslator::load(&mp)
@@ -254,7 +254,7 @@ fn stress_slice_bilingual() {
     {
         let feeder = pipeline.feeder.lock().unwrap();
         feeder.send("warm-1", "Hello everyone, welcome to the show.");
-        feeder.send("warm-2", "Today we are going to talk about live subtitles.");
+        feeder.send("warm-2", "Today we are going to talk about VoxPerch.");
         feeder.send("warm-3", "Let's get started with the first topic.");
     }
     // 等首句回填（含模型冷加载）

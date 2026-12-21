@@ -126,7 +126,7 @@ impl HistoryStore for HistoryDb {
     fn export_txt(&self) -> Result<String, HistoryError> {
         let entries = self.recent(u32::MAX, 0)?;
         let mut out = String::with_capacity(entries.len() * 128);
-        out.push_str("# Live Subtitles 历史导出\n\n");
+        out.push_str("# VoxPerch 历史导出\n\n");
         for e in entries {
             out.push_str(&format!("[{}] {}\n", e.ts, e.source_text));
             if let Some(t) = e.translated_text {

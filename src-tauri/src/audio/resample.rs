@@ -1,13 +1,11 @@
-//! 48k→16k 下混重采样（rubato FastFixedIn，f32 mono）。
-//!
-//! tap 原生输出 48kHz/interleaved f32（PoC 实测），本层降采样到
-//! 16kHz/mono 送下游 ASR。FastFixedIn 要求固定 chunk 输入，IO 回调
-//! 块大小不定 → 环形缓冲按固定块切分。
-//! 源采样率非整数倍（如 44.1k）时由 rubato 内插处理，无需特判。
+//! 变长 f32 mono 输入 → 固定大小分块 → 带抗混叠低通的 16 kHz 重采样。
+//! 一次回调可能远大于一个处理块，只缓存尚未凑满一块的尾部。
 
-use rubato::{FastFixedIn, PolynomialDegree, Resampler};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 
-/// 固定处理块（输入侧帧数）：48k 下 ≈10.7ms，低延迟且 FFT 开销小
+/// 48 kHz 下约 10.7 ms
 const IN_CHUNK: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
@@ -21,81 +19,61 @@ pub enum ResamplerError {
     UnevenChunk(usize),
 }
 
-/// 重采样级：不定长输入 → 环形缓冲 → 固定块 FastFixedIn → 输出
 pub struct ResampleStage {
-    resampler: FastFixedIn<f32>,
-    /// 输入环形缓冲（mono 单通道）
-    ring: Vec<f32>,
-    /// ring 写位置
-    write: usize,
-    /// ring 有效帧数
-    filled: usize,
-    /// 输出暂存（process_into_buffer 输出长度）
+    resampler: SincFixedIn<f32>,
+    pending: Vec<f32>,
     out_buf: Vec<f32>,
 }
 
 impl ResampleStage {
     pub fn new(src_rate: usize, dst_rate: usize) -> Self {
         assert!(src_rate > 0 && dst_rate > 0, "rates must be positive");
+        // 纯多项式抽样会把 8 kHz 以上的系统音乐、效果音折叠进语音频段。
+        let params = SincInterpolationParameters {
+            sinc_len: 128,
+            f_cutoff: 0.90,
+            interpolation: SincInterpolationType::Linear,
+            oversampling_factor: 64,
+            window: WindowFunction::BlackmanHarris2,
+        };
         let ratio = dst_rate as f64 / src_rate as f64;
-        let resampler = FastFixedIn::<f32>::new(
-            ratio,
-            1.0,           // 固定比率（48k/16k 恒定）
-            PolynomialDegree::Septic,
-            IN_CHUNK,
-            1,             // mono
-        )
-        .expect("FastFixedIn construct");
-        // 输出块上限：chunk * ratio，加安全余量
-        let out_cap = (IN_CHUNK as f64 * ratio).ceil() as usize + 16;
+        let resampler = SincFixedIn::<f32>::new(ratio, 1.0, params, IN_CHUNK, 1)
+            .expect("SincFixedIn construct");
+        let out_buf = vec![0.0; resampler.output_frames_max()];
         Self {
             resampler,
-            ring: vec![0.0; IN_CHUNK * 4],
-            write: 0,
-            filled: 0,
-            out_buf: vec![0.0; out_cap],
+            pending: Vec::with_capacity(IN_CHUNK),
+            out_buf,
         }
     }
 
     /// 输入不定长 f32 mono 块，返回本次产出的 16kHz 帧（可能为空）
-    pub fn process(&mut self, input: &[f32]) -> Result<Vec<f32>, ResamplerError> {
-        for &s in input {
-            self.ring[self.write] = s;
-            self.write = (self.write + 1) % self.ring.len();
-            if self.filled < self.ring.len() {
-                self.filled += 1;
+    pub fn process(&mut self, mut input: &[f32]) -> Result<Vec<f32>, ResamplerError> {
+        let blocks = (self.pending.len() + input.len()) / IN_CHUNK;
+        let mut out = Vec::with_capacity(blocks * self.out_buf.len());
+        while !input.is_empty() {
+            let n = input.len().min(IN_CHUNK - self.pending.len());
+            self.pending.extend_from_slice(&input[..n]);
+            input = &input[n..];
+            if self.pending.len() < IN_CHUNK {
+                break;
             }
-        }
-        let mut out = Vec::new();
-        // 凑满固定块就重采样
-        while self.filled >= IN_CHUNK {
-            // 取出一块（保持环形语义）
-            let start = (self.write + self.ring.len() - self.filled) % self.ring.len();
-            let mut chunk = Vec::with_capacity(IN_CHUNK);
-            if start + IN_CHUNK <= self.ring.len() {
-                chunk.extend_from_slice(&self.ring[start..start + IN_CHUNK]);
-            } else {
-                let first = self.ring.len() - start;
-                chunk.extend_from_slice(&self.ring[start..]);
-                chunk.extend_from_slice(&self.ring[..IN_CHUNK - first]);
-            }
-            self.filled -= IN_CHUNK;
-
-            let (in_used, out_len) = self
-                .resampler
-                .process_into_buffer(&[&chunk[..]], &mut [&mut self.out_buf[..]], None)
-                .map_err(|e| ResamplerError::Process(e.to_string()))?;
-            debug_assert_eq!(in_used, IN_CHUNK);
-            if out_len > 0 {
-                out.extend_from_slice(&self.out_buf[..out_len]);
-            }
+            let result = self.resampler.process_into_buffer(
+                &[self.pending.as_slice()],
+                &mut [self.out_buf.as_mut_slice()],
+                None,
+            );
+            self.pending.clear();
+            let (used, written) = result.map_err(|e| ResamplerError::Process(e.to_string()))?;
+            debug_assert_eq!(used, IN_CHUNK);
+            out.extend_from_slice(&self.out_buf[..written]);
         }
         Ok(out)
     }
 
     /// 缓冲内未凑满块的残余帧数（诊断用）
     pub fn pending(&self) -> usize {
-        self.filled
+        self.pending.len()
     }
 }
 
@@ -103,6 +81,38 @@ impl ResampleStage {
 mod tests {
     use super::*;
     use crate::audio::TARGET_RATE;
+
+    fn sine(rate: usize, hz: f32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|sample| (sample as f32 / rate as f32 * 2.0 * std::f32::consts::PI * hz).sin())
+            .collect()
+    }
+
+    #[test]
+    fn large_io_callbacks_preserve_every_frame_across_chunk_boundaries() {
+        let input = sine(48_000, 440.0, 16_384 + 317);
+        let mut reference = ResampleStage::new(48_000, TARGET_RATE);
+        let expected: Vec<_> = input
+            .chunks(256)
+            .flat_map(|part| reference.process(part).unwrap())
+            .collect();
+        let mut stage = ResampleStage::new(48_000, TARGET_RATE);
+        assert!(stage.process(&input[..317]).unwrap().is_empty());
+        let actual = stage.process(&input[317..]).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+        assert_eq!(stage.pending(), 317);
+    }
+
+    #[test]
+    fn out_of_band_audio_does_not_alias_into_speech() {
+        let mut stage = ResampleStage::new(48_000, TARGET_RATE);
+        let out = stage.process(&sine(48_000, 12_000.0, 2048)).unwrap();
+        // 12kHz 若直接抽样会折叠成 4kHz，干扰送给识别器的音频。
+        let steady = &out[128..];
+        let rms = (steady.iter().map(|s| s * s).sum::<f32>() / steady.len() as f32).sqrt();
+        assert!(rms < 0.01, "rms={rms}");
+    }
 
     /// 整数倍降采样（48000→16000，1/3）：帧计数守恒（±重采样延迟余量）
     #[test]
@@ -174,7 +184,7 @@ mod tests {
     #[test]
     fn target_matches_convention() {
         let stage = ResampleStage::new(48_000, TARGET_RATE);
-        // 构造即验证比率合法（FastFixedIn panic-free）
+        // 构造即验证比率合法
         drop(stage);
     }
 }

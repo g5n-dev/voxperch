@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { createPinia } from "pinia";
 import { mount } from "@vue/test-utils";
 
 import SubtitleLine from "@/components/SubtitleLine.vue";
@@ -13,6 +14,7 @@ const line = { sourceText: "hello world", translatedText: "你好世界" };
 
 function mountLine(mode: DisplayMode, l?: { sourceText: string; translatedText?: string }) {
   return mount(SubtitleLine, {
+    global: { plugins: [createPinia()] },
     props: { line: l ?? line, fontSize: "28px", displayMode: mode },
   });
 }
@@ -46,4 +48,5 @@ describe("SubtitleLine display modes", () => {
     const w = mountLine("bilingual", { sourceText: "pending line" });
     expect(w.text()).toContain("pending line");
     expect(w.text()).not.toContain("翻译中");
-  });});
+  });
+});

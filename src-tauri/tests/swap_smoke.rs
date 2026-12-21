@@ -24,14 +24,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use live_subtitles_lib::audio::{create_source, SourceKind};
-use live_subtitles_lib::events::{
+use voxperch_lib::audio::{create_source, SourceKind};
+use voxperch_lib::events::{
     AudioLevelPayload, ErrorPayload, HeartbeatPayload, SubtitleLinePayload, SubtitlePartialPayload,
 };
-use live_subtitles_lib::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
-use live_subtitles_lib::pipeline::{EventSink, Pipeline, TranslateConfig};
-use live_subtitles_lib::translate::embedded::{resolve_model_path, EmbeddedTranslator};
-use live_subtitles_lib::translate::EngineKind;
+use voxperch_lib::pipeline::backpressure::{TranslateDispatcher, TranslateSink};
+use voxperch_lib::pipeline::{EventSink, Pipeline, TranslateConfig};
+use voxperch_lib::translate::embedded::{resolve_model_path, EmbeddedTranslator};
+use voxperch_lib::translate::EngineKind;
 
 struct SwapSink {
     levels: std::sync::atomic::AtomicU64,
@@ -58,7 +58,7 @@ struct CollectUpdated {
 }
 
 impl TranslateSink for CollectUpdated {
-    fn subtitle_updated(&self, p: live_subtitles_lib::events::SubtitleUpdatedPayload) {
+    fn subtitle_updated(&self, p: voxperch_lib::events::SubtitleUpdatedPayload) {
         self.updated.lock().unwrap().push(p.id.clone());
     }
     fn error(&self, _p: ErrorPayload) {}
@@ -96,7 +96,7 @@ fn spawn_silent_loop(secs: u64) {
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_len.to_le_bytes());
     buf.resize(44 + data_len as usize, 0);
-    let path = std::env::temp_dir().join("live-subtitles-swap-silent.wav");
+    let path = std::env::temp_dir().join("voxperch-swap-silent.wav");
     if std::fs::write(&path, &buf).is_err() {
         println!("WARN: 静音 wav 生成失败——音频连续性断言将可能失败");
         return;
@@ -165,7 +165,7 @@ fn swap_embedded_off_on_real_engine() {
     }
 
     // EngineFactory 是 FnOnce Box（swap 一次消耗一个）——工厂函数按需新建
-    let make_factory = |mp: std::path::PathBuf| -> live_subtitles_lib::pipeline::backpressure::EngineFactory {
+    let make_factory = |mp: std::path::PathBuf| -> voxperch_lib::pipeline::backpressure::EngineFactory {
         Box::new(move |_kind, sink| {
             let mp2 = mp.clone();
             Ok(TranslateDispatcher::start(EngineKind::Embedded, sink, move || {

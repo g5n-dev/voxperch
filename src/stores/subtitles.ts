@@ -16,8 +16,9 @@ export const useSubtitlesStore = defineStore("subtitles", () => {
   const lines = ref<SubtitleLine[]>([]);
   const audioLevel = ref(0);
 
-  /** partial 事件：只刷新当前行（150ms 节流由 useSubtitleStream 负责） */
+  /** partial 事件：只刷新当前行（过滤部分引擎连续传入的相同中间结果） */
   function onPartial(text: string): void {
+    if (currentLine.value?.text === text) return;
     currentLine.value = { text, updatedAt: Date.now() };
   }
 
@@ -46,7 +47,7 @@ export const useSubtitlesStore = defineStore("subtitles", () => {
   /** T01 占位演示：三行示例滚动 + partial 刷新（验收：3 行滚动无闪烁） */
   function seedDemo(): void {
     lines.value = [
-      { id: "demo-1", ts: new Date().toISOString(), sourceText: "Welcome to Live Subtitles.", translatedText: "欢迎使用实时字幕。" },
+      { id: "demo-1", ts: new Date().toISOString(), sourceText: "Welcome to VoxPerch.", translatedText: "欢迎使用 VoxPerch。" },
       { id: "demo-2", ts: new Date().toISOString(), sourceText: "This overlay window is always on top.", translatedText: "此悬浮窗始终置顶。" },
       { id: "demo-3", ts: new Date().toISOString(), sourceText: "Press Cmd+Shift+L to hide or show it.", translatedText: "按 Cmd+Shift+L 显隐悬浮窗。" },
     ];

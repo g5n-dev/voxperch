@@ -31,6 +31,10 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    // Node 25's empty global localStorage shadows jsdom's per-window implementation.
+    execArgv: process.allowedNodeEnvironmentFlags.has("--no-experimental-webstorage")
+      ? ["--no-experimental-webstorage"]
+      : [],
     include: ["src/**/*.spec.ts"],
   },
 });

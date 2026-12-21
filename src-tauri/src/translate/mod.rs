@@ -1,9 +1,10 @@
 //! 翻译层（T03）：Translator trait + 引擎档位路由（v0.3）。
 //!
-//! 档位：embedded（默认，llama.cpp 进程内）/ ollama（增强档，探测到已运行才可切）/
+//! 档位：apple（默认，macOS 本机翻译）/ embedded（llama.cpp 进程内）/ ollama（增强档）/
 //! cloud（P2 显式开关，T05 遗留补全：HTTPS-only、仅发文本、运行时门控）/
 //! off（ASR-only 短路，模型不加载内存归零）。档位切换 = 销毁旧引擎 + 按需构建新引擎（≤10s）。
 
+pub mod apple;
 pub mod cloud;
 pub mod embedded;
 pub mod ollama;
@@ -13,6 +14,8 @@ use thiserror::Error;
 /// 翻译错误（thiserror 分层 → error 事件 {code, userHint, detail}）
 #[derive(Debug, Error)]
 pub enum TranslateError {
+    #[error("系统翻译不可用: {0}")]
+    AppleUnavailable(String),
     /// 内置引擎初始化失败（模型缺失/加载超时等）
     #[error("内置翻译引擎初始化失败: {0}")]
     EmbeddedInit(String),
@@ -40,6 +43,7 @@ impl TranslateError {
     /// 分层错误码（error 事件 code 字段）
     pub fn code(&self) -> &'static str {
         match self {
+            Self::AppleUnavailable(_) => "translate-apple-unavailable",
             Self::EmbeddedInit(_) => "translate-embedded-init",
             Self::Inference(_) => "translate-inference",
             Self::OllamaUnavailable(_) => "translate-ollama-unavailable",
@@ -53,6 +57,7 @@ impl TranslateError {
     /// 用户可操作话术（error 事件 userHint 字段）
     pub fn user_hint(&self) -> String {
         match self {
+            Self::AppleUnavailable(d) => d.clone(),
             Self::EmbeddedInit(_) => "内置翻译模型加载失败，已切换为仅显示原文".into(),
             Self::Inference(_) => "本句翻译失败，仅显示原文".into(),
             Self::OllamaUnavailable(d) => format!("Ollama 增强档不可用：{d}"),
@@ -99,7 +104,7 @@ pub fn derive_source_lang(locale: &str) -> String {
         .to_string()
 }
 
-/// 翻译器统一接口（embedded/ollama 同构；cloud 为 P2 占位）
+/// 翻译器统一接口
 pub trait Translator {
     fn translate(&mut self, req: &TranslationRequest) -> Result<String, TranslateError>;
     fn name(&self) -> &'static str;
@@ -110,7 +115,9 @@ pub trait Translator {
 pub enum EngineKind {
     /// ASR-only（关闭翻译，模型不加载）
     Off,
-    /// 内置 llama.cpp 1.5b（默认）
+    /// Apple Translation（默认）
+    Apple,
+    /// 内置 llama.cpp 1.5b
     Embedded,
     /// Ollama qwen2.5:3b（增强档，探测到已运行才可切）
     Ollama,
@@ -122,6 +129,7 @@ impl EngineKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "off" => Some(Self::Off),
+            "apple" => Some(Self::Apple),
             "embedded" => Some(Self::Embedded),
             "ollama" => Some(Self::Ollama),
             "cloud" => Some(Self::Cloud),
@@ -132,16 +140,17 @@ impl EngineKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Apple => "apple",
             Self::Embedded => "embedded",
             Self::Ollama => "ollama",
             Self::Cloud => "cloud",
         }
     }
 
-    /// 单句翻译超时（D6 per-engine：云档网络往返放宽到 5.5s；本地档维持 2.5s。
-    /// 云档需宽于 curl --max-time 5s，让子进程先自然退出占优）
+    /// 单句翻译超时。Apple 跨进程调用和云档的网络请求各有独立的超时。
     pub fn timeout(&self) -> std::time::Duration {
         match self {
+            Self::Apple => std::time::Duration::from_secs(6),
             Self::Cloud => std::time::Duration::from_millis(5500),
             _ => crate::pipeline::backpressure::TRANSLATE_TIMEOUT,
         }
@@ -180,6 +189,7 @@ mod tests {
     fn engine_kind_roundtrip() {
         for k in [
             EngineKind::Off,
+            EngineKind::Apple,
             EngineKind::Embedded,
             EngineKind::Ollama,
             EngineKind::Cloud,

@@ -4,7 +4,7 @@
 #
 # 做的事：
 #   1. 校验 .app 产物存在且不落后 HEAD（.app 滞后是复发性风险，Run #11/#14）
-#   2. open --env LS_SMOKE_MEASURE=1 启动 .app（LaunchServices 路径 = 真实 TCC 上下文）
+#   2. open --env VP_SMOKE_MEASURE=1 启动 .app（LaunchServices 路径 = 真实 TCC 上下文）
 #      --stdout/--stderr 捕获 harness 日志（tap/ASR/翻译事件直读）
 #   3. 轮询等 p0-measure-*.json 报告落盘（harness 完成后 _exit(0) 自退）
 #   4. 提取关键指标摘要（partial 首字/final 定稿/译文回填/方向校验/判定）
@@ -22,9 +22,9 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP="${REPO_DIR}/src-tauri/target/release/bundle/macos/Live Subtitles.app"
-PLAN_ARTIFACTS="${REPO_DIR}/../live-subtitles-plan/artifacts"
-BIN_IN_APP="Contents/MacOS/live-subtitles"
+APP="${REPO_DIR}/src-tauri/target/release/bundle/macos/VoxPerch.app"
+PLAN_ARTIFACTS="${REPO_DIR}/../voxperch-plan/artifacts"
+BIN_IN_APP="Contents/MacOS/voxperch"
 
 # ---------- 前置校验 ----------
 if [ ! -d "$APP" ]; then
@@ -56,9 +56,9 @@ REPORT_JSON=""
 
 # 杀掉已有同模式进程（幂等：上次 WAIT_USER 后 .app 常驻托盘是正常行为——
 # harness 路径 _exit(0) 已退出，此处只防僵尸）
-if pgrep -f "LS_SMOKE_MEASURE" >/dev/null 2>&1; then
+if pgrep -f "VP_SMOKE_MEASURE" >/dev/null 2>&1; then
     echo "WARN: 检测到残留测量进程，先清理" >&2
-    pkill -f "LS_SMOKE_MEASURE" 2>/dev/null || true
+    pkill -f "VP_SMOKE_MEASURE" 2>/dev/null || true
     sleep 1
 fi
 
@@ -68,8 +68,8 @@ echo "log: ${RUN_LOG}"
 
 # ---------- 启动 .app 进 harness（stdout/stderr 直写日志文件）----------
 /usr/bin/open -n \
-    --env LS_SMOKE_MEASURE=1 \
-    --env LS_SMOKE_REPORT_DIR="$PLAN_ARTIFACTS" \
+    --env VP_SMOKE_MEASURE=1 \
+    --env VP_SMOKE_REPORT_DIR="$PLAN_ARTIFACTS" \
     --stdout "$RUN_LOG" \
     --stderr "$RUN_LOG" \
     "$APP"
@@ -128,7 +128,7 @@ if [ "$RESULT" = "PASS" ]; then
 elif [ "$RESULT" = "WAIT_USER" ]; then
     echo ""
     echo "等待人工：请在弹出的系统授权窗口点击「允许」后重跑本脚本"
-    echo "（若无弹窗：系统设置 → 隐私与安全性 → 语音识别 检查 Live Subtitles 状态）"
+    echo "（若无弹窗：系统设置 → 隐私与安全性 → 语音识别 检查 VoxPerch 状态）"
     exit 0  # WAIT_USER 属正常语义不算失败
 else
     exit 1

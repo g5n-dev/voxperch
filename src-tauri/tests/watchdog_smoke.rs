@@ -37,13 +37,13 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use live_subtitles_lib::audio::{create_source, SourceKind};
-use live_subtitles_lib::events::{
+use voxperch_lib::audio::{create_source, SourceKind};
+use voxperch_lib::events::{
     AudioLevelPayload, ErrorPayload, HeartbeatPayload, SubtitleLinePayload, SubtitlePartialPayload,
 };
-use live_subtitles_lib::pipeline::watchdog::{decide, WatchdogAction, WatchdogInput, WatchdogParams};
-use live_subtitles_lib::pipeline::{EventSink, Pipeline};
-use live_subtitles_lib::translate::TranslateError;
+use voxperch_lib::pipeline::watchdog::{decide, WatchdogAction, WatchdogInput, WatchdogParams};
+use voxperch_lib::pipeline::{EventSink, Pipeline};
+use voxperch_lib::translate::TranslateError;
 
 /// 真实 watchdog 语义巡检节奏（supervisor 同款 5s）
 const PATROL_INTERVAL: Duration = Duration::from_secs(5);
@@ -68,13 +68,13 @@ impl EventSink for SmokeSink {
 }
 
 struct NoopTranslate;
-impl live_subtitles_lib::pipeline::backpressure::TranslateSink for NoopTranslate {
-    fn subtitle_updated(&self, _p: live_subtitles_lib::events::SubtitleUpdatedPayload) {}
+impl voxperch_lib::pipeline::backpressure::TranslateSink for NoopTranslate {
+    fn subtitle_updated(&self, _p: voxperch_lib::events::SubtitleUpdatedPayload) {}
     fn error(&self, _p: ErrorPayload) {}
     fn dropped(&self, _id: &str, _reason: &str) {}
 }
 
-fn noop_factory() -> live_subtitles_lib::pipeline::backpressure::EngineFactory {
+fn noop_factory() -> voxperch_lib::pipeline::backpressure::EngineFactory {
     Box::new(|_e, _s| Err(TranslateError::Cancelled))
 }
 
@@ -84,11 +84,11 @@ struct StallingRelay {
     stall: Arc<AtomicBool>,
 }
 
-impl live_subtitles_lib::audio::AudioSource for StallingRelay {
+impl voxperch_lib::audio::AudioSource for StallingRelay {
     fn kind(&self) -> SourceKind {
         SourceKind::System
     }
-    fn start(&mut self) -> Result<live_subtitles_lib::audio::Capture, live_subtitles_lib::audio::AudioError> {
+    fn start(&mut self) -> Result<voxperch_lib::audio::Capture, voxperch_lib::audio::AudioError> {
         // 内部起真实 tap
         let mut inner = create_source(SourceKind::System);
         let cap = inner.start()?;
@@ -120,7 +120,7 @@ impl live_subtitles_lib::audio::AudioSource for StallingRelay {
                 }
             })
             .expect("spawn relay");
-        Ok(live_subtitles_lib::audio::Capture {
+        Ok(voxperch_lib::audio::Capture {
             handle: cap.handle,
             samples: rx_out,
         })
@@ -131,7 +131,7 @@ impl live_subtitles_lib::audio::AudioSource for StallingRelay {
 #[ignore = "真机档：真实 tap + 真实 watchdog 参数（约 80s）"]
 fn watchdog_prod_semantics_on_real_tap() {
     let params = WatchdogParams::PROD;
-    let translate_sink: Arc<dyn live_subtitles_lib::pipeline::backpressure::TranslateSink> =
+    let translate_sink: Arc<dyn voxperch_lib::pipeline::backpressure::TranslateSink> =
         Arc::new(NoopTranslate);
     let sink = Arc::new(SmokeSink {
         beats: <AtomicU64Wrapper>::new(0),

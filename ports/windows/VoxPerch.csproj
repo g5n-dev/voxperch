@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <UseWindowsForms>true</UseWindowsForms>
+    <SelfContained>true</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Version>0.6.3</Version>
+    <DebugType Condition="'$(Configuration)'=='Release'">None</DebugType>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+    <Product>VoxPerch</Product>
+    <ApplicationIcon>../../src-tauri/icons/icon.ico</ApplicationIcon>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>VoxPerch</AssemblyName>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <WebRoot Condition="'$(WebRoot)' == ''">$(MSBuildProjectDirectory)/../../dist-portable</WebRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
+    <PackageReference Include="System.Speech" Version="10.0.16" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="LLamaSharp" Version="0.27.0" />
+    <PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.27.0" />
+    <Compile Remove="tests/**/*.cs" />
+    <Content Include="Windows-README.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="licenses/*.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../src-tauri/icons/Phosphor-LICENSE" Link="licenses/Phosphor.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(NetCoreRoot)LICENSE.txt" Link="licenses/DotNet.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(NuGetPackageRoot)/system.speech/10.0.16/THIRD-PARTY-NOTICES.TXT" Link="licenses/DotNet-ThirdParty.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(NuGetPackageRoot)/microsoft.web.webview2/1.0.4402.50/LICENSE.txt" Link="licenses/WebView2.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(WebRoot)/**/*">
+      <Link>wwwroot/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <PropertyGroup Condition="Exists('WindowsTranslation.cs')">
+    <DefineConstants>$(DefineConstants);LOCAL_TRANSLATOR</DefineConstants>
+  </PropertyGroup>
+  <!-- WebView2 targets reference both controls. Only the WinForms control is used. -->
+  <Target Name="RemoveWpfWebView" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+  <Target Name="CheckFrontend" BeforeTargets="Build">
+    <Error Condition="!Exists('$(WebRoot)/index.html')" Text="Build dist-portable/index.html before publishing." />
+  </Target>
+</Project>

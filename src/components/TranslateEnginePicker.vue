@@ -1,23 +1,36 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { PhTranslate } from "@phosphor-icons/vue";
 import { invoke } from "@tauri-apps/api/core";
 
 import { useSessionStore } from "@/stores/session";
 import { useSettingsStore } from "@/stores/settings";
 import type { TranslateEngine } from "@/types";
 
-/**
- * 翻译引擎档位（T03，v0.3 D6）：embedded 内置 qwen2.5:1.5b 默认 /
- * ollama 增强档（探测 qwen2.5:3b 已拉取才可选）/ cloud 云翻译（T05 P2 显式开关：
- * 二次确认 + 仅发文本 + HTTPS-only）/ off ASR-only（模型卸载内存归零）。
- * 档位切换走后端热重建管道（切换 ≤10s 验收）。
- */
 const settings = useSettingsStore();
 const session = useSessionStore();
 
-/** Ollama 探测结果（null = 未探测） */
-const ollamaProbed = ref<boolean | null>(null);
+const localModels = ref<string[]>([]);
+const localError = ref("");
+const localDraft = ref(settings.ollamaModel);
 const probing = ref(false);
+const hasLocal = computed(() => !probing.value && localModels.value.includes(localDraft.value));
+const localHint = computed(() => {
+  if (probing.value) return "正在检查本机模型…";
+  if (localError.value) return localError.value;
+  if (!localModels.value.length) return "暂无本机模型，请在 Ollama 安装后刷新。";
+  if (!hasLocal.value) return "未找到 " + localDraft.value + "，请重新选择。";
+  return "本机翻译 · " + localModels.value.length + " 个已安装模型";
+});
+
+function validName(name: string) {
+  return (
+    /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(name) &&
+    !name.includes("//") &&
+    !name.includes("..") &&
+    !/[/:]$/.test(name)
+  );
+}
 
 /** 云翻译状态（keyConfigured = 环境变量已配置；null = 未查询） */
 interface CloudStatus {
@@ -26,27 +39,48 @@ interface CloudStatus {
   keyConfigured: boolean;
 }
 const cloud = ref<CloudStatus | null>(null);
+const cloudDraft = ref(settings.cloudModel);
+const cloudName = computed(() => cloudDraft.value.trim());
+const cloudValid = computed(() => validName(cloudName.value));
 const cloudProbing = ref(false);
-/** 二次确认：0 未按 / 1 已按一次（再按才切换） */
-const cloudConfirmStage = ref(0);
+const cloudResult = ref<{ available: boolean; message: string }>();
+const confirmingCloud = ref(false);
+const pending = ref<TranslateEngine>();
+const selected = computed(() => pending.value ?? settings.translateEngine);
+const busy = computed(() => !!pending.value);
+
+watch(
+  () => settings.ollamaModel,
+  (name) => (localDraft.value = name),
+);
+watch(
+  () => settings.cloudModel,
+  (name) => (cloudDraft.value = name),
+);
+watch(cloudDraft, () => {
+  confirmingCloud.value = false;
+  cloudResult.value = undefined;
+});
 
 /** 翻译链路状态（丢弃计数等运行指标） */
 interface TranslationStatus {
   engine: string;
   enabled: boolean;
-  modelPresent: boolean;
-  dropped: number;
-  degraded: boolean;
+  modelExists: boolean;
+  dispatcher?: { dropped: number };
 }
 const status = ref<TranslationStatus | null>(null);
 
 async function probeOllama(): Promise<void> {
+  if (probing.value) return;
   probing.value = true;
+  localError.value = "";
   try {
-    const r = await invoke<{ available: boolean }>("probe_ollama");
-    ollamaProbed.value = r.available;
+    const models = await invoke<string[]>("ollama_models");
+    localModels.value = models.filter(validName);
   } catch {
-    ollamaProbed.value = false;
+    localModels.value = [];
+    localError.value = "无法连接本机 Ollama，请启动服务后刷新。";
   } finally {
     probing.value = false;
   }
@@ -61,22 +95,22 @@ async function refreshCloud(): Promise<void> {
 }
 
 async function probeCloud(): Promise<void> {
+  if (!cloud.value?.keyConfigured || !cloudValid.value || cloudProbing.value) return;
+  const model = cloudName.value;
   cloudProbing.value = true;
+  cloudResult.value = undefined;
   try {
-    const r = await invoke<{ available: boolean; sample?: string; error?: string }>("probe_cloud");
-    if (r.available) {
-      session.onError({
-        code: "cloud-probe-ok",
-        userHint: `云翻译可用（示例：${r.sample ?? ""}）`,
-      });
-    } else {
-      session.onError({
-        code: "cloud-probe-failed",
-        userHint: `云翻译不可用：${r.error ?? "未知错误"}`,
-      });
-    }
+    const r = await invoke<{ available: boolean; sample?: string; error?: string }>("probe_cloud", { model });
+    if (cloudName.value !== model) return;
+    cloudResult.value = {
+      available: r.available,
+      message: r.available
+        ? "连接成功" + (r.sample ? " · " + r.sample : "")
+        : r.error?.split("|").pop() || "连接失败，请检查云翻译设置。",
+    };
   } catch {
-    /* Rust 侧未就绪 */
+    if (cloudName.value === model)
+      cloudResult.value = { available: false, message: "无法连接云翻译，请稍后重试。" };
   } finally {
     cloudProbing.value = false;
   }
@@ -90,40 +124,38 @@ async function refreshStatus(): Promise<void> {
   }
 }
 
-async function applyEngine(engine: TranslateEngine): Promise<void> {
-  await invoke("set_translate_engine", { engine });
-  settings.setTranslateEngine(engine);
-  if (engine === "off") {
-    // ASR-only：翻译开关同步关闭（模型卸载内存归零）
-    await invoke("set_translation_enabled", { enabled: false });
-    settings.setTranslateEnabled(false);
-  } else {
-    await invoke("set_translation_enabled", { enabled: true });
-    settings.setTranslateEnabled(true);
-  }
+function confirmCloud() {
+  if (!cloud.value?.keyConfigured || !cloudValid.value || busy.value) return;
+  confirmingCloud.value = selected.value !== "cloud" || cloudName.value !== settings.cloudModel;
 }
 
 async function pickEngine(engine: TranslateEngine): Promise<void> {
-  // 云档两步确认（隐私红线：切换前明确"字幕文本将发送到云端"）
-  if (engine === "cloud" && cloudConfirmStage.value === 0) {
-    cloudConfirmStage.value = 1;
+  if (busy.value || (engine === "ollama" && !hasLocal.value)) return;
+  if (engine === "cloud" && !(confirmingCloud.value && cloud.value?.keyConfigured && cloudValid.value))
     return;
-  }
-  cloudConfirmStage.value = 0;
+  const model = engine === "cloud" ? cloudName.value : engine === "ollama" ? localDraft.value : undefined;
+  confirmingCloud.value = false;
+  pending.value = engine;
+  session.dismissError();
   try {
-    await applyEngine(engine);
+    await invoke("set_translate_engine", model ? { engine, model } : { engine });
+    const enabled = engine !== "off";
+    if (settings.translateEnabled !== enabled) await invoke("set_translation_enabled", { enabled });
+    if (engine === "ollama" && model) settings.setOllamaModel(model);
+    if (engine === "cloud" && model) settings.setCloudModel(model);
+    settings.setTranslateEngine(engine);
+    settings.setTranslateEnabled(enabled);
   } catch (e) {
+    if (engine === "ollama") localDraft.value = settings.ollamaModel;
     session.onError({
       code: "translate-engine-set-failed",
-      userHint: `切换翻译引擎失败：${String(e)}`,
+      userHint: String(e).split("|").pop() || "无法切换翻译引擎，请重试。",
     });
     return;
+  } finally {
+    pending.value = undefined;
   }
   await refreshStatus();
-}
-
-function resetCloudConfirm(): void {
-  cloudConfirmStage.value = 0;
 }
 
 onMounted(() => {
@@ -134,134 +166,249 @@ onMounted(() => {
 </script>
 
 <template>
-  <div data-testid="translate-engine-picker" class="flex flex-col gap-2 text-sm">
-    <label class="flex items-center gap-2">
-      <input
-        type="radio"
-        name="translate-engine-picker"
-        value="embedded"
-        :checked="settings.translateEngine === 'embedded'"
-        data-testid="translate-engine-embedded"
-        @change="pickEngine('embedded')"
-      />
-      内置引擎（qwen2.5:1.5b，本地 Metal 推理，默认）
-    </label>
-    <label
-      class="flex items-center gap-2"
-      :class="ollamaProbed === false ? 'opacity-50' : ''"
-      :title="
-        ollamaProbed === false
-          ? '未探测到 Ollama（qwen2.5:3b）：安装 Ollama 并拉取模型后可用'
-          : ''
-      "
-    >
-      <input
-        type="radio"
-        name="translate-engine-picker"
-        value="ollama"
-        :checked="settings.translateEngine === 'ollama'"
-        :disabled="ollamaProbed === false"
-        data-testid="translate-engine-ollama"
-        @change="pickEngine('ollama')"
-      />
-      Ollama 增强档（qwen2.5:3b）
-      <span
-        v-if="probing"
-        class="text-xs text-neutral-500"
-      >探测中…</span>
-      <span
-        v-else-if="ollamaProbed === true"
-        class="text-xs text-emerald-400"
-        data-testid="translate-engine-ollama-ok"
-      >已就绪</span>
-      <span
-        v-else-if="ollamaProbed === false"
-        class="text-xs text-neutral-500"
-        data-testid="translate-engine-ollama-missing"
-      >未检测到</span>
-    </label>
-    <label class="flex items-center gap-2">
-      <input
-        type="radio"
-        name="translate-engine-picker"
-        value="cloud"
-        :checked="settings.translateEngine === 'cloud'"
-        data-testid="translate-engine-cloud"
-        @change="pickEngine('cloud')"
-      />
-      云翻译（P2，<span class="text-amber-400">字幕文本将外发</span>）
-      <span
-        v-if="cloud && !cloud.keyConfigured"
-        class="text-xs text-neutral-500"
-        data-testid="translate-engine-cloud-nokey"
-      >未配置 API Key</span>
-    </label>
-    <!-- 云档二次确认区（两步确认：第一次点击只亮确认条，再次点击才真正切换） -->
-    <div
-      v-if="cloudConfirmStage === 1"
-      class="ml-6 flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
-      data-testid="cloud-confirm-bar"
-    >
-      <span class="text-amber-300">
-        确认开启云翻译？识别出的字幕文本将发送到 {{ cloud?.apiBase }}（仅文本，不含音频）。
-      </span>
-      <button
-        type="button"
-        class="rounded bg-amber-600 px-2 py-1 font-medium text-white hover:bg-amber-500"
-        data-testid="cloud-confirm-yes"
-        @click="pickEngine('cloud')"
-      >确认开启</button>
-      <button
-        type="button"
-        class="rounded bg-neutral-700 px-2 py-1 text-neutral-200 hover:bg-neutral-600"
-        data-testid="cloud-confirm-no"
-        @click="resetCloudConfirm"
-      >取消</button>
-    </div>
-    <div
-      v-if="cloud && cloud.keyConfigured"
-      class="ml-6 text-xs text-neutral-500"
-      data-testid="cloud-config-summary"
-    >
-      {{ cloud.apiBase }} · {{ cloud.model }} · Key 已配置
-      <button
-        type="button"
-        class="ml-2 text-sky-400 hover:underline"
-        data-testid="cloud-probe-btn"
-        :disabled="cloudProbing"
-        @click="probeCloud"
-      >{{ cloudProbing ? "测试中…" : "测试连通" }}</button>
-    </div>
-    <label class="flex items-center gap-2">
-      <input
-        type="radio"
-        name="translate-engine-picker"
-        value="off"
-        :checked="settings.translateEngine === 'off'"
-        data-testid="translate-engine-off"
-        @change="pickEngine('off')"
-      />
-      关闭翻译（仅原文，模型卸载）
-    </label>
+  <fieldset class="engine-picker" data-testid="translate-engine-picker" :disabled="busy">
+    <legend><PhTranslate :size="20" aria-hidden="true" />翻译引擎</legend>
 
-    <!-- 运行指标（丢弃计数/降级状态如实展示，D6） -->
-    <div
-      v-if="status"
-      class="mt-1 text-xs text-neutral-500"
-      data-testid="translate-engine-status"
-    >
-      <template v-if="status.enabled">
-        当前引擎 {{ status.engine }}
-        <template v-if="!status.modelPresent && status.engine === 'embedded'">（模型文件缺失！）</template>
-        · 已丢弃 {{ status.dropped }} 句
-        <span
-          v-if="status.degraded"
-          class="text-amber-400"
-          data-testid="translate-engine-degraded"
-        >· 已降级（超时保护中，10s 探测恢复）</span>
-      </template>
-      <template v-else>翻译已关闭（ASR-only）</template>
+    <div class="engine-row">
+      <label>
+        <input
+          type="radio"
+          name="engine"
+          :checked="selected === 'apple'"
+          data-testid="translate-engine-apple"
+          @change="pickEngine('apple')"
+        />
+        Apple 系统翻译
+        <small>使用本机语言包</small>
+      </label>
     </div>
-  </div>
+    <div class="engine-row">
+      <label>
+        <input
+          type="radio"
+          name="engine"
+          :checked="selected === 'off'"
+          data-testid="translate-engine-off"
+          @change="pickEngine('off')"
+        />
+        关闭翻译
+        <small>仅显示原文</small>
+      </label>
+    </div>
+    <div class="engine-row">
+      <label>
+        <input
+          type="radio"
+          name="engine"
+          :checked="selected === 'embedded'"
+          :disabled="!status?.modelExists"
+          @change="pickEngine('embedded')"
+        />
+        Qwen
+        <small>{{ status?.modelExists ? "本机模型已安装" : "模型未安装" }}</small>
+      </label>
+    </div>
+    <div class="engine-row model-row">
+      <label>
+        <input
+          type="radio"
+          name="engine"
+          data-testid="translate-engine-ollama"
+          :checked="selected === 'ollama'"
+          :disabled="!hasLocal"
+          @change="pickEngine('ollama')"
+        />
+        Ollama
+        <small>{{ localHint }}</small>
+      </label>
+      <button type="button" data-testid="ollama-refresh" :disabled="probing" @click="probeOllama">
+        刷新列表
+      </button>
+      <section v-if="localModels.length" class="model-controls">
+        <select
+          v-model="localDraft"
+          aria-label="Ollama 本机翻译模型"
+          data-testid="ollama-model"
+          :disabled="probing"
+          @change="selected === 'ollama' && pickEngine('ollama')"
+        >
+          <option v-if="!localModels.includes(localDraft)" :value="localDraft" disabled>
+            选择已安装的模型
+          </option>
+          <option v-for="name in localModels" :key="name" :value="name">{{ name }}</option>
+        </select>
+        <button
+          v-if="selected !== 'ollama'"
+          type="button"
+          :disabled="!hasLocal"
+          @click="pickEngine('ollama')"
+        >
+          启用
+        </button>
+      </section>
+    </div>
+    <div class="engine-row model-row">
+      <label>
+        <input
+          type="radio"
+          name="engine"
+          :checked="selected === 'cloud'"
+          :disabled="!cloud?.keyConfigured || !cloudValid"
+          data-testid="translate-engine-cloud"
+          @click.prevent="confirmCloud"
+        />
+        云翻译
+        <small>{{ cloud?.keyConfigured ? "仅发送字幕文本，音频留在本机" : "未配置 API Key" }}</small>
+      </label>
+      <button
+        v-if="cloud?.keyConfigured"
+        type="button"
+        data-testid="probe-cloud"
+        :disabled="cloudProbing || !cloudValid"
+        title="仅发送一句示例文本，不发送当前字幕或音频"
+        @click="probeCloud"
+      >
+        {{ cloudProbing ? "测试中…" : "测试连接" }}
+      </button>
+      <section v-if="cloud?.keyConfigured" class="model-controls">
+        <input
+          v-model="cloudDraft"
+          class="cloud-name"
+          type="text"
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-label="云翻译模型名称"
+          :aria-invalid="!cloudValid"
+          placeholder="输入云翻译模型名"
+          data-testid="cloud-model"
+          @keydown.enter.prevent="confirmCloud"
+        />
+        <button
+          v-if="selected !== 'cloud' || cloudName !== settings.cloudModel"
+          type="button"
+          data-testid="apply-cloud-model"
+          :disabled="!cloudValid"
+          @click="confirmCloud"
+        >
+          {{ selected === "cloud" ? "应用模型" : "启用" }}
+        </button>
+        <small v-if="!cloudValid" class="invalid">请输入有效模型名，最长 128 个字符，如 gpt-4o-mini。</small>
+      </section>
+    </div>
+    <section
+      v-if="confirmingCloud"
+      class="confirm-cloud"
+      data-testid="cloud-confirm-bar"
+      role="alert"
+      @keydown.esc.stop="confirmingCloud = false"
+    >
+      <p>
+        确认使用 {{ cloudName }} 后，字幕文本会发送到 {{ cloud?.apiBase }}。{{
+          settings.audioService ? "音频另由已配置的转写服务处理。" : "音频留在本机。"
+        }}
+      </p>
+      <button type="button" @click="confirmingCloud = false">取消</button>
+      <button type="button" class="accept-cloud" @click="pickEngine('cloud')">确认开启</button>
+    </section>
+    <p v-if="cloudResult" class="engine-status" :class="{ failed: !cloudResult.available }" role="status">
+      {{ cloudResult.message }}
+    </p>
+    <p v-if="status?.dispatcher" class="engine-status">本次已跳过 {{ status.dispatcher.dropped }} 句翻译</p>
+  </fieldset>
 </template>
 
+<style scoped src="../styles/engine-picker.css"></style>
+<style scoped>
+.model-row {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.model-controls {
+  display: flex;
+  align-items: center;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 8px;
+  padding: 0 0 10px 26px;
+}
+.model-controls select,
+.model-controls .cloud-name {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  height: 34px;
+  padding-inline: 10px;
+  border: 1px solid #35485a;
+  border-radius: 8px;
+  background: #10161e;
+  color: #edf3fb;
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+.model-controls .cloud-name {
+  appearance: auto;
+  box-shadow: none;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.model-controls .cloud-name[aria-invalid="true"] {
+  border-color: #b85f6a;
+}
+.model-controls .invalid {
+  flex-basis: 100%;
+  color: #ffabb1;
+}
+@container (max-width: 480px) {
+  .model-controls {
+    padding-left: 0;
+  }
+  .model-controls select,
+  .model-controls .cloud-name {
+    height: 38px;
+  }
+}
+.confirm-cloud {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 12px;
+  background: #251f24;
+  border: 1px solid #5b3a44;
+  border-radius: 12px;
+  font-size: 13px;
+  gap: 8px;
+}
+.confirm-cloud p {
+  margin: 0 auto 0 0;
+  flex: 1 1 245px;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 480px) {
+  .confirm-cloud p {
+    flex-basis: 100%;
+  }
+}
+.engine-picker .accept-cloud {
+  color: #ffabb1;
+  background: #382028;
+  border-color: #77424b;
+}
+.engine-picker .accept-cloud:hover:enabled {
+  background: #472831;
+  border-color: #ffabb1;
+}
+.engine-status {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--subtle);
+  overflow-wrap: anywhere;
+}
+.engine-status.failed {
+  color: #ffabb1;
+}
+</style>

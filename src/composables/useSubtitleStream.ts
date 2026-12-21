@@ -1,4 +1,5 @@
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen } from "@/ports/bridge";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import type { AudioLevelPayload, ErrorPayload, HeartbeatPayload, SubtitleLine } from "@/types";
 
@@ -10,6 +11,8 @@ export const EVENTS = {
   audioLevel: "audio-level",
   heartbeat: "heartbeat",
   error: "error",
+  capture: "capture-changed",
+  overlay: "overlay-visibility",
 } as const;
 
 export interface SubtitlePartialPayload {
@@ -23,6 +26,8 @@ export interface SubtitleUpdatedPayload {
 
 /** 事件订阅封装（T02.5 起由视图挂载调用；T01 供联调 mock 使用） */
 export async function subscribeSubtitleStream(handlers: {
+  onCapture?: (active: boolean) => void;
+  onOverlay?: (visible: boolean) => void;
   onPartial?: (p: SubtitlePartialPayload) => void;
   onLine?: (l: SubtitleLine) => void;
   onUpdated?: (u: SubtitleUpdatedPayload) => void;
@@ -36,12 +41,18 @@ export async function subscribeSubtitleStream(handlers: {
     unlisteners.push(await listen<T>(event, (e) => cb(e.payload)));
   };
 
-  await bind(EVENTS.subtitlePartial, handlers.onPartial);
-  await bind(EVENTS.subtitleLine, handlers.onLine);
-  await bind(EVENTS.subtitleUpdated, handlers.onUpdated);
-  await bind(EVENTS.audioLevel, handlers.onLevel);
-  await bind(EVENTS.heartbeat, handlers.onHeartbeat);
-  await bind(EVENTS.error, handlers.onError);
-
+  try {
+    await bind(EVENTS.capture, handlers.onCapture);
+    await bind(EVENTS.overlay, handlers.onOverlay);
+    await bind(EVENTS.subtitlePartial, handlers.onPartial);
+    await bind(EVENTS.subtitleLine, handlers.onLine);
+    await bind(EVENTS.subtitleUpdated, handlers.onUpdated);
+    await bind(EVENTS.audioLevel, handlers.onLevel);
+    await bind(EVENTS.heartbeat, handlers.onHeartbeat);
+    await bind(EVENTS.error, handlers.onError);
+  } catch (error) {
+    for (const off of unlisteners) off();
+    throw error;
+  }
   return unlisteners;
 }

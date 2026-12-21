@@ -1,8 +1,4 @@
-//! 事件常量与 payload（前后端唯一对齐面，前端 src/composables/useSubtitleStream.ts）。
-//! T01 定义齐全；T02 起推送 audio-level/heartbeat，T02.5 起推送 subtitle-*。
-
-// 常量与 payload 为 T02/T02.5/T03 预留（当前阶段尚无发送方），显式放行 dead_code
-#![allow(dead_code)]
+//! Tauri 按 serde 的字段名原样发送事件，需与 src/composables/useSubtitleStream.ts 一致。
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +21,7 @@ pub struct SubtitlePartialPayload {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct SubtitleLinePayload {
     /// ULID：final 与译文回填共用同一 ID
     pub id: String,
@@ -36,6 +33,7 @@ pub struct SubtitleLinePayload {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct SubtitleUpdatedPayload {
     pub id: String,
     pub translated_text: String,
@@ -47,12 +45,14 @@ pub struct AudioLevelPayload {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct HeartbeatPayload {
     pub ts: String,
     pub audio_seconds: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct ErrorPayload {
     /// 分层错误码（如 speech-permission-denied）
     pub code: String,
@@ -60,4 +60,53 @@ pub struct ErrorPayload {
     pub user_hint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, to_value};
+
+    #[test]
+    fn subtitle_events_use_webview_keys_and_keep_the_line_id() {
+        let line = SubtitleLinePayload {
+            id: "a".into(),
+            ts: "2026-12-18T12:00:00Z".into(),
+            source_text: "Hello".into(),
+            translated_text: None,
+        };
+        let update = SubtitleUpdatedPayload {
+            id: line.id.clone(),
+            translated_text: "你好".into(),
+        };
+        assert_eq!(
+            to_value(&line).unwrap(),
+            json!({"id":"a", "ts":"2026-12-18T12:00:00Z", "sourceText":"Hello"})
+        );
+        assert_eq!(
+            to_value(update).unwrap(),
+            json!({"id":"a", "translatedText":"你好"})
+        );
+    }
+
+    #[test]
+    fn heartbeat_and_error_reach_the_webview() {
+        let heartbeat = HeartbeatPayload {
+            ts: "2026-12-18T12:00:00Z".into(),
+            audio_seconds: 5.25,
+        };
+        let error = ErrorPayload {
+            code: "speech-permission-denied".into(),
+            user_hint: "请允许语音识别".into(),
+            detail: None,
+        };
+        assert_eq!(
+            to_value(heartbeat).unwrap(),
+            json!({"ts":"2026-12-18T12:00:00Z", "audioSeconds":5.25})
+        );
+        assert_eq!(
+            to_value(error).unwrap(),
+            json!({"code":"speech-permission-denied", "userHint":"请允许语音识别"})
+        );
+    }
 }

@@ -1,344 +1,432 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { PhCaretDown, PhCheck, PhDownloadSimple, PhFolderOpen, PhWaveform } from "@phosphor-icons/vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-
 import { useSessionStore } from "@/stores/session";
 import { useSettingsStore } from "@/stores/settings";
+import { whisperNames, type WhisperModel } from "@/types";
 
-/**
- * 识别模式 + 语言选择 + 授权状态（T02.5；T04 起 whisper 高精度档激活）。
- * 语言可用性如实展示（R9）：onDevice=false 的语言置灰并提示
- * “下载语言资产或切换 whisper 高精度档”。
- * whisper 档：模型就绪才可选；未就绪展示下载入口（进度 + 取消）。
- */
+interface ModelFile {
+  id: WhisperModel;
+  size: number;
+  ready: boolean;
+  file: string;
+}
+interface ModelStatus {
+  models?: ModelFile[];
+  model?: WhisperModel | null;
+  ready: boolean;
+  modelSize?: number;
+  downloading: boolean;
+  progress?: { fraction: number };
+  error?: string | null;
+}
+type LocalMode = "system-ondevice" | "whisper";
+type FileAction = "download" | "cancel" | "import";
+const props = defineProps<{ locked?: boolean }>();
+const emit = defineEmits<{ refresh: [] }>();
 const settings = useSettingsStore();
 const session = useSessionStore();
+const usage: Record<WhisperModel, string> = {
+  tiny: "轻量，适合快速预览",
+  base: "适合日常对话",
+  small: "适合会议和讲座",
+  medium: "侧重准确度，内存占用较高",
+  largev3turbo: "兼顾速度和准确度，适合高配置设备",
+};
 
-interface AsrStatus {
-  authStatus: "notDetermined" | "denied" | "restricted" | "authorized";
-  locale: string;
-  mode: string;
-  localeOnDevice: boolean | null;
-  whisperReady: boolean;
-}
+const status = ref<ModelStatus>();
+const candidate = ref(settings.whisperModel);
+const action = ref<FileAction>();
+const pending = ref<LocalMode>();
+const message = ref("");
+const failure = ref("");
+const lookupError = ref("");
+const cancelling = ref(false);
+const mode = computed(() => pending.value ?? settings.asrMode);
+const downloading = computed(() => !!status.value?.downloading);
+const busy = computed(() => !!pending.value || !!action.value);
+const blocked = computed(() => props.locked || busy.value);
+const models = computed<ModelFile[]>(() => {
+  const info = status.value;
+  if (info?.models?.length) return info.models;
+  // Base is the only choice reported by the original single-model bridge.
+  return [{ id: "base", size: info?.modelSize || 147951465, ready: !!info?.ready, file: "ggml-base.bin" }];
+});
+const choice = computed(() => models.value.find((m) => m.id === candidate.value) ?? models.value[0]);
+const current = computed(() => settings.asrMode === "whisper" && settings.whisperModel === choice.value.id);
+const missing = computed(
+  () =>
+    status.value &&
+    settings.asrMode === "whisper" &&
+    !models.value.some((m) => m.id === settings.whisperModel && m.ready),
+);
+const progress = computed(() =>
+  Math.round(100 * Math.max(0, Math.min(1, Number(status.value?.progress?.fraction) || 0))),
+);
+const taskError = computed(() => {
+  const info = status.value;
+  if (!info?.error || (info.model && info.model !== choice.value.id)) return "";
+  return hint(info.error);
+});
+const cancelled = computed(() => taskError.value.startsWith("已取消"));
+const error = computed(() => failure.value || lookupError.value || (cancelled.value ? "" : taskError.value));
+const canUse = computed(
+  () => !blocked.value && !lookupError.value && !downloading.value && choice.value.ready,
+);
+const hint = (e: unknown) =>
+  String(e)
+    .split("|")
+    .pop()!
+    .replace(/^Error: /, "")
+    .trim() || "操作未完成，请重试。";
+const size = (bytes: number) =>
+  bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + " GB" : Math.round(bytes / 1e6) + " MB";
+let timer: ReturnType<typeof setTimeout> | undefined;
+let revision = 0;
+let disposed = false;
 
-interface LocaleCap {
-  id: string;
-  onDevice: boolean;
-}
+watch(
+  () => settings.whisperModel,
+  (id) => {
+    if (!downloading.value) candidate.value = id;
+  },
+);
 
-interface DownloadProgress {
-  downloaded: number;
-  total: number;
-  fraction: number;
-  bytesPerSec: number;
-}
-
-interface WhisperModelStatus {
-  ready: boolean;
-  modelPath: string;
-  modelSize: number;
-  downloading: boolean;
-  progress: DownloadProgress;
-}
-
-const status = ref<AsrStatus | null>(null);
-const whisper = ref<WhisperModelStatus | null>(null);
-/** 常用语言（R9 验收语言 + 常见），全量按需展开 */
-const COMMON_LOCALES = [
-  "zh-CN",
-  "en-US",
-  "ja-JP",
-  "ko-KR",
-  "en-GB",
-  "zh-TW",
-  "fr-FR",
-  "de-DE",
-] as const;
-const caps = ref<Map<string, boolean>>(new Map());
-const capsLoading = ref(false);
-
-let unlistenProgress: UnlistenFn | null = null;
-
-async function refreshStatus(): Promise<void> {
+async function refresh(notify = false) {
+  if (disposed) return;
+  clearTimeout(timer);
+  const ticket = ++revision;
   try {
-    status.value = await invoke<AsrStatus>("asr_status");
-  } catch {
-    /* Rust 侧未就绪 */
-  }
-}
-
-async function refreshWhisper(): Promise<void> {
-  try {
-    whisper.value = await invoke<WhisperModelStatus>("whisper_model_status");
-  } catch {
-    /* 命令未就绪（T04 前的产物） */
-  }
-}
-
-async function loadCapabilities(): Promise<void> {
-  capsLoading.value = true;
-  try {
-    const r = await invoke<{ locales: LocaleCap[] }>("asr_locales");
-    caps.value = new Map(r.locales.map((l) => [l.id, l.onDevice]));
-  } catch {
-    /* 枚举失败保持空（asr_status 单查兜底） */
-  } finally {
-    capsLoading.value = false;
-  }
-}
-
-async function requestAuth(): Promise<void> {
-  try {
-    await invoke<string>("request_speech_authorization");
-  } catch (e) {
-    session.onError({
-      code: "speech-permission-denied",
-      userHint: String(e).split("|").pop() ?? "语音识别授权失败",
-    });
-  }
-  await refreshStatus();
-}
-
-async function pickMode(mode: "system-auto" | "system-ondevice" | "whisper"): Promise<void> {
-  if (mode === "whisper" && !whisper.value?.ready) return; // 未就绪不可选
-  try {
-    await invoke("set_asr_mode", { mode });
-    settings.setAsrMode(mode);
-  } catch (e) {
-    session.onError({
-      code: "asr-mode-set-failed",
-      userHint: String(e).split("|").pop() ?? `切换识别模式失败：${String(e)}`,
-    });
-    return;
-  }
-  await refreshStatus();
-}
-
-async function startDownload(): Promise<void> {
-  try {
-    await invoke("whisper_model_download");
-  } catch (e) {
-    session.onError({
-      code: "whisper-model-download-failed",
-      userHint: String(e).split("|").pop() ?? "whisper 模型下载启动失败",
-    });
-  }
-  await refreshWhisper();
-}
-
-async function cancelDownload(): Promise<void> {
-  try {
-    await invoke("whisper_model_cancel");
-  } catch {
-    /* 取消幂等 */
-  }
-  await refreshWhisper();
-}
-
-function pickLocale(locale: string): void {
-  if (locale === status.value?.locale) return;
-  void invoke("set_asr_language", { locale }).then(
-    () => void refreshStatus(),
-    (e: unknown) => {
-      session.onError({
-        code: "asr-locale-set-failed",
-        userHint: `切换语言失败：${String(e)}`,
-      });
-    },
-  );
-}
-
-function localeOnDevice(locale: string): boolean | null {
-  if (caps.value.has(locale)) return caps.value.get(locale) ?? null;
-  if (status.value?.locale === locale) return status.value.localeOnDevice;
-  return null;
-}
-
-function isDisabled(locale: string): boolean {
-  // 未加载能力前不置灰（避免闪烁）；确认 onDevice=false 才禁用
-  return localeOnDevice(locale) === false;
-}
-
-function fmtBytes(b: number): string {
-  if (b >= 1024 * 1024) return `${(b / 1024 / 1024).toFixed(1)}MB`;
-  if (b >= 1024) return `${(b / 1024).toFixed(0)}KB`;
-  return `${b}B`;
-}
-
-onMounted(() => {
-  void refreshStatus();
-  void loadCapabilities();
-  void refreshWhisper();
-  // 下载进度事件（Rust 侧 0.5s 节流推送）
-  void listen<DownloadProgress>("whisper-model-progress", (e) => {
-    if (whisper.value) {
-      whisper.value.downloading = true;
-      whisper.value.progress = e.payload;
+    const info = await invoke<ModelStatus>("whisper_model_status");
+    if (disposed || ticket !== revision) return;
+    if (!info) throw "本机服务没有返回模型状态。";
+    const finished = downloading.value && !info.downloading;
+    const wasMissing = !!missing.value;
+    const known = !!status.value;
+    status.value = info;
+    lookupError.value = "";
+    if (info.downloading) candidate.value = info.model || candidate.value;
+    if (!info.downloading && cancelling.value) {
+      cancelling.value = false;
+      if (!info.error && !choice.value.ready) message.value = "已取消下载";
     }
-  }).then((u) => {
-    unlistenProgress = u;
-  });
+    if ((notify && !info.downloading) || finished || (known && wasMissing !== !!missing.value))
+      emit("refresh");
+  } catch (e) {
+    if (disposed || ticket !== revision) return;
+    lookupError.value = "无法检查本机模型。" + hint(e);
+  }
+  // Schedule only after the previous IPC returns. No idle or overlapping polls.
+  if (downloading.value) timer = setTimeout(() => void refresh(), 750);
+}
+
+function inspect() {
+  if (!busy.value) void refresh();
+}
+onMounted(() => {
+  inspect();
+  window.addEventListener("focus", inspect);
+});
+onUnmounted(() => {
+  disposed = true;
+  clearTimeout(timer);
+  window.removeEventListener("focus", inspect);
 });
 
-onUnmounted(() => {
-  unlistenProgress?.();
-});
+function select(event: Event) {
+  candidate.value = (event.target as HTMLSelectElement).value as WhisperModel;
+  message.value = failure.value = "";
+}
+
+async function pick(next: LocalMode) {
+  if (blocked.value || (next === "whisper" ? !canUse.value || current.value : mode.value === next)) return;
+  const model = choice.value.id;
+  pending.value = next;
+  failure.value = message.value = "";
+  session.dismissError();
+  try {
+    await invoke("set_asr_mode", next === "whisper" ? { mode: next, model } : { mode: next });
+    if (next === "whisper") settings.setWhisperModel(model);
+    settings.setAsrMode(next);
+    if (!disposed) emit("refresh");
+  } catch (e) {
+    failure.value = hint(e);
+    session.onError({ code: "asr-mode-set-failed", userHint: failure.value });
+    if (next === "whisper") await refresh();
+  } finally {
+    pending.value = undefined;
+  }
+}
+
+async function manage(next: FileAction) {
+  if (
+    busy.value ||
+    cancelling.value ||
+    (next === "cancel" ? !downloading.value : props.locked || downloading.value)
+  )
+    return;
+  clearTimeout(timer);
+  ++revision;
+  action.value = next;
+  failure.value = message.value = "";
+  try {
+    if (next === "import") {
+      const imported = await invoke<WhisperModel | null>("whisper_model_import");
+      if (!imported) return;
+      candidate.value = imported;
+      message.value = "已导入 Whisper " + whisperNames[imported];
+    } else if (next === "download") {
+      await invoke("whisper_model_download", { model: choice.value.id });
+    } else {
+      await invoke("whisper_model_cancel");
+      cancelling.value = true;
+    }
+    await refresh(next === "import" || next === "download");
+  } catch (e) {
+    failure.value = hint(e);
+    if (downloading.value) await refresh();
+  } finally {
+    action.value = undefined;
+  }
+}
 </script>
 
 <template>
-  <div data-testid="asr-picker-root" class="flex flex-col gap-3">
-    <!-- 授权状态条 -->
-    <div
-      v-if="status && status.authStatus !== 'authorized'"
-      data-testid="asr-auth-banner"
-      class="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
-    >
-      <template v-if="status.authStatus === 'notDetermined'">
-        尚未授权语音识别。
-        <button
-          type="button"
-          class="ml-1 underline underline-offset-2 hover:text-amber-100"
-          data-testid="asr-auth-request"
-          @click="requestAuth"
-        >
-          立即授权
-        </button>
-        （弹窗需在 .app 产物下出现）
-      </template>
-      <template v-else-if="status.authStatus === 'denied'">
-        语音识别权限被拒绝——请到 系统设置 → 隐私与安全性 → 语音识别 开启
-        <span class="font-medium">Live Subtitles</span> 后重试
-      </template>
-      <template v-else> 语音识别不可用（系统受限） </template>
-    </div>
-
-    <!-- 识别模式 -->
-    <div class="flex flex-col gap-2 text-sm">
-      <label class="flex items-center gap-2">
+  <fieldset class="engine-picker" data-testid="asr-picker-root">
+    <legend><PhWaveform :size="20" aria-hidden="true" />语音识别</legend>
+    <div class="engine-row">
+      <label>
         <input
           type="radio"
-          name="asr-mode-picker"
-          value="system-auto"
-          :checked="status?.mode === 'system-auto'"
-          data-testid="asr-picker-mode-auto"
-          @change="pickMode('system-auto')"
-        />
-        系统自动（本机识别）
-      </label>
-      <label class="flex items-center gap-2">
-        <input
-          type="radio"
-          name="asr-mode-picker"
-          value="system-ondevice"
-          :checked="status?.mode === 'system-ondevice'"
+          name="asr"
+          :checked="mode === 'system-ondevice' || mode === 'system-auto'"
+          :disabled="blocked"
           data-testid="asr-picker-mode-ondevice"
-          @change="pickMode('system-ondevice')"
+          @change="pick('system-ondevice')"
         />
-        仅本机 + 语言校验
+        Apple 语音识别
+        <small>使用 macOS 本机语音包</small>
       </label>
-      <label
-        class="flex items-center gap-2"
-        :class="{ 'opacity-50': !whisper?.ready && !whisper?.downloading }"
-        :data-whisper-ready="whisper?.ready ? 'true' : 'false'"
-      >
+    </div>
+    <div class="engine-row whisper">
+      <label>
         <input
           type="radio"
-          name="asr-mode-picker"
-          value="whisper"
-          :checked="status?.mode === 'whisper'"
-          :disabled="!whisper?.ready"
+          name="asr"
+          :checked="mode === 'whisper'"
+          :disabled="!canUse"
           data-testid="asr-picker-mode-whisper"
-          @change="pickMode('whisper')"
+          @change="pick('whisper')"
         />
-        whisper 高精度档
+        Whisper
+        <small>{{
+          settings.asrMode === "whisper"
+            ? "当前使用 " + whisperNames[settings.whisperModel]
+            : "多语言模型，本机离线转写"
+        }}</small>
       </label>
 
-      <!-- whisper 模型卡（未就绪时展示下载入口） -->
-      <div
-        v-if="whisper && !whisper.ready"
-        data-testid="whisper-model-card"
-        class="ml-6 rounded-md border border-neutral-700 bg-neutral-800/60 px-3 py-2 text-xs"
-      >
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-neutral-300">whisper base 模型（{{ fmtBytes(whisper.modelSize) }}，仅一次）</span>
-          <span
-            v-if="whisper.downloading"
-            class="text-neutral-400"
-            data-testid="whisper-dl-percent"
-          >
-            {{ (whisper.progress.fraction * 100).toFixed(0) }}%
-          </span>
+      <section class="models" aria-label="Whisper 本机模型">
+        <div class="model-controls">
+          <div class="choice">
+            <select
+              aria-label="Whisper 识别模型"
+              data-testid="whisper-model"
+              :value="choice.id"
+              :disabled="busy || downloading || !status"
+              :title="choice.file"
+              @change="select"
+            >
+              <option v-for="m in models" :key="m.id" :value="m.id">
+                {{ whisperNames[m.id] }} · {{ size(m.size) }}{{ m.ready ? " ✓" : "" }}
+              </option>
+            </select>
+            <PhCaretDown :size="13" aria-hidden="true" />
+          </div>
+          <small class="usage">
+            <span v-if="status && !downloading" :class="{ ready: choice.ready }"
+              >{{ choice.ready ? "已安装" : "未安装" }} · </span
+            >{{ usage[choice.id] }}
+          </small>
+          <div class="actions">
+            <button
+              v-if="!downloading"
+              type="button"
+              data-testid="whisper-import"
+              title="从此 Mac 选择 Whisper 模型文件"
+              :disabled="blocked"
+              @click="manage('import')"
+            >
+              <PhFolderOpen :size="15" aria-hidden="true" />{{ action === "import" ? "导入中…" : "导入文件" }}
+            </button>
+            <button
+              v-if="downloading"
+              type="button"
+              data-testid="whisper-download"
+              :disabled="busy || cancelling"
+              @click="manage('cancel')"
+            >
+              {{ cancelling ? "正在取消…" : "取消下载" }}
+            </button>
+            <button
+              v-else-if="lookupError"
+              type="button"
+              data-testid="whisper-retry"
+              :disabled="busy"
+              @click="inspect"
+            >
+              重新检查
+            </button>
+            <button
+              v-else-if="!choice.ready"
+              type="button"
+              data-testid="whisper-download"
+              :disabled="blocked || !status"
+              @click="manage('download')"
+            >
+              <PhDownloadSimple :size="15" aria-hidden="true" />{{
+                !status ? "检查中…" : action === "download" ? "准备中…" : "下载模型"
+              }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="activate"
+              data-testid="whisper-activate"
+              :disabled="!canUse || current"
+              @click="pick('whisper')"
+            >
+              <PhCheck v-if="current" :size="15" aria-hidden="true" />{{
+                current ? "已启用" : "启用 " + whisperNames[choice.id]
+              }}
+            </button>
+          </div>
         </div>
-        <!-- 进度条 -->
-        <div
-          v-if="whisper.downloading"
-          class="mt-1.5 h-1.5 overflow-hidden rounded bg-neutral-700"
-          data-testid="whisper-dl-bar"
-        >
-          <div
-            class="h-full rounded bg-sky-500 transition-[width] duration-300"
-            :style="{ width: `${Math.min(100, whisper.progress.fraction * 100)}%` }"
-          />
+        <div v-if="downloading" class="progress" role="status">
+          <progress aria-label="模型下载进度" :value="progress" max="100" />
+          <span>{{ whisperNames[choice.id] }} · {{ progress }}%</span>
         </div>
-        <div class="mt-1.5 flex items-center gap-2">
-          <button
-            v-if="!whisper.downloading"
-            type="button"
-            class="rounded bg-sky-600 px-2 py-0.5 text-[11px] text-white hover:bg-sky-500"
-            data-testid="whisper-dl-start"
-            @click="startDownload"
-          >
-            下载模型
-          </button>
-          <button
-            v-else
-            type="button"
-            class="rounded bg-neutral-700 px-2 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-600"
-            data-testid="whisper-dl-cancel"
-            @click="cancelDownload"
-          >
-            取消（支持断点续传）
-          </button>
-          <span v-if="whisper.downloading" class="text-neutral-500">
-            {{ fmtBytes(whisper.progress.bytesPerSec) }}/s
-          </span>
-        </div>
-      </div>
+        <p v-if="error" class="problem" role="alert">{{ error }}</p>
+        <p v-else-if="cancelled || message" role="status">{{ cancelled ? taskError : message }}</p>
+        <p v-if="missing" class="problem" data-testid="whisper-missing">
+          当前的 Whisper {{ whisperNames[settings.whisperModel] }} 文件缺失，请重新下载或切换识别方式。
+        </p>
+        <p v-if="locked">停止字幕后可切换识别方式或安装模型。</p>
+      </section>
     </div>
-
-    <!-- 识别语言（R9 实测：onDevice 才可用；whisper 档下此选择同样生效——主语言子 tag） -->
-    <div class="flex flex-col gap-1.5 text-sm">
-      <span class="text-xs text-neutral-400">
-        识别语言{{ capsLoading ? "（能力枚举中…）" : "" }}
-      </span>
-      <div class="flex flex-wrap gap-1.5">
-        <button
-          v-for="loc in COMMON_LOCALES"
-          :key="loc"
-          type="button"
-          :disabled="isDisabled(loc)"
-          :data-testid="`asr-locale-${loc}`"
-          :data-active="status?.locale === loc ? 'true' : 'false'"
-          :title="
-            isDisabled(loc)
-              ? '此语言暂不支持本机识别：可在 系统设置 → 键盘 → 听写 下载语言资产，或切换 whisper 高精度档'
-              : ''
-          "
-          class="rounded-md px-2.5 py-1 text-xs transition-colors"
-          :class="[
-            status?.locale === loc
-              ? 'bg-sky-600 text-white'
-              : isDisabled(loc)
-                ? 'cursor-not-allowed bg-neutral-800 text-neutral-500'
-                : 'bg-neutral-800 text-neutral-200 hover:bg-neutral-700',
-          ]"
-          @click="pickLocale(loc)"
-        >
-          {{ loc }}
-        </button>
-      </div>
-    </div>
-  </div>
+    <slot />
+  </fieldset>
 </template>
+
+<style scoped src="../styles/engine-picker.css"></style>
+<style scoped>
+.whisper {
+  display: block;
+  padding-bottom: 13px;
+}
+.models {
+  margin-left: 26px;
+  min-width: 0;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.model-controls {
+  display: grid;
+  grid-template-columns: minmax(192px, 30%) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px 14px;
+}
+.choice {
+  position: relative;
+  min-width: 0;
+}
+.choice select {
+  display: block;
+  width: 100%;
+  appearance: none;
+  padding: 6px 25px 6px 10px;
+  min-height: 32px;
+  background: #10161e;
+  border: 1px solid #35485a;
+  border-radius: 8px;
+  color: #edf3fb;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.choice svg {
+  position: absolute;
+  top: 50%;
+  right: 9px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.usage {
+  overflow-wrap: anywhere;
+}
+.ready {
+  color: var(--accent);
+}
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.actions .activate:enabled {
+  background: var(--accent);
+  border-color: transparent;
+  color: #0c1924;
+}
+.actions .activate:enabled:hover {
+  background: #a4e6ff;
+}
+.models p,
+.progress {
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+}
+.problem {
+  color: #ffb298;
+}
+.progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.progress progress {
+  flex: 1;
+  min-width: 0;
+  height: 6px;
+  accent-color: var(--accent);
+}
+@container (max-width: 620px) {
+  .model-controls {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .usage {
+    grid-area: 2/1/3/3;
+  }
+}
+@container (max-width: 496px) {
+  .models {
+    margin-left: 24px;
+  }
+  .model-controls {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+  .usage {
+    grid-area: auto;
+  }
+  .choice select {
+    min-height: 36px;
+  }
+  .actions button {
+    flex-grow: 1;
+    justify-content: center;
+  }
+}
+</style>

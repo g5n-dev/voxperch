@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Live Subtitles",
-  "version": "0.1.0",
-  "identifier": "com.frank.live-subtitles",
+  "productName": "VoxPerch",
+  "version": "0.6.3",
+  "identifier": "com.frank.voxperch",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1421",
@@ -14,36 +14,45 @@
     "windows": [
       {
         "label": "overlay",
-        "title": "Live Subtitles",
+        "title": "VoxPerch",
         "url": "overlay.html",
-        "width": 720,
-        "height": 240,
+        "width": 790,
+        "height": 234,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "focus": false,
+        "focusable": false,
+        "acceptFirstMouse": true,
         "skipTaskbar": true,
-        "visible": true,
+        "visible": false,
         "resizable": true,
         "shadow": false,
-        "additionalBrowserArgs": ""
+        "additionalBrowserArgs": "",
+        "minWidth": 380,
+        "minHeight": 136,
+        "visibleOnAllWorkspaces": true
       },
       {
         "label": "settings",
-        "title": "Live Subtitles 设置",
+        "title": "VoxPerch",
         "url": "settings.html",
-        "width": 480,
-        "height": 640,
-        "visible": false,
+        "width": 1040,
+        "height": 696,
+        "visible": true,
         "decorations": true,
-        "resizable": true
+        "resizable": true,
+        "minHeight": 490,
+        "minWidth": 480,
+        "center": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 18,
+          "y": 30
+        }
       }
     ],
-    "trayIcon": {
-      "iconPath": "icons/icon.png",
-      "iconAsTemplate": true,
-      "menuOnLeftClick": false
-    },
     "security": {
       "csp": null
     },
@@ -51,7 +60,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app"],
+    "targets": [
+      "app"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -59,8 +70,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": {
-      "models/qwen2.5-1.5b-q4_k_m.gguf": "models/qwen2.5-1.5b-q4_k_m.gguf"
-    }
+    "resources": [
+      "models/",
+      "icons/Phosphor-LICENSE"
+    ]
   }
 }

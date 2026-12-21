@@ -3,11 +3,13 @@
 //! T03 起翻译 dispatcher 接管 final：译文回填 subtitle-updated；
 //! T03.5 补 watchdog 健康快照 / 翻译链路原位热切换）。
 
+#[cfg(test)]
+mod apple_test;
+
 pub mod backpressure;
 pub mod level;
 pub mod watchdog;
 
-use std::sync::mpsc::TryRecvError;
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -106,14 +108,14 @@ fn asr_error_payload(e: &AsrError) -> ErrorPayload {
 /// 引擎层据此显式翻译方向 + 同语言确定性短路（不再让模型猜「是否已译」）
 #[derive(Clone)]
 pub struct TranslateFeeder {
-    tx: Option<mpsc::Sender<TranslationRequest>>,
+    tx: Option<backpressure::TranslationSender>,
     source_lang: String,
     target_lang: String,
 }
 
 impl TranslateFeeder {
     pub fn new(
-        tx: mpsc::Sender<TranslationRequest>,
+        tx: backpressure::TranslationSender,
         source_lang: String,
         target_lang: String,
     ) -> Self {
@@ -133,7 +135,7 @@ impl TranslateFeeder {
     /// 换新 dispatcher 入口（引擎/语言切换）
     pub fn swap(
         &mut self,
-        tx: mpsc::Sender<TranslationRequest>,
+        tx: backpressure::TranslationSender,
         source_lang: String,
         target_lang: String,
     ) {
@@ -204,6 +206,8 @@ impl AsrSink for AsrEventSink {
     }
 
     fn final_result(&self, text: &str) {
+        if text.trim().is_empty() { return; }
+        self.last_partial_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let id = ulid::Ulid::new().to_string();
         let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         self.sink.subtitle_line(SubtitleLinePayload {
@@ -220,7 +224,8 @@ impl AsrSink for AsrEventSink {
         self.translate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(&id, text);    }
+            .send(&id, text);
+    }
 
     fn asr_error(&self, err: &AsrError) {
         log::error!("asr error: {err}");
@@ -250,6 +255,12 @@ pub struct Pipeline {
     restart_budget: u32,
 }
 
+pub(crate) enum Recognition {
+    System(String, AsrMode),
+    Whisper(String, String),
+    Service(std::sync::Arc<crate::asr::service::AudioService>, String),
+}
+
 impl Pipeline {
     /// 启动管道：捕获 → resample（源内完成）→ 电平/心跳事件 + 采样分流；
     /// asr = Some((locale, mode)) 时启动 ASR 消费线程（T02.5）；
@@ -276,6 +287,26 @@ impl Pipeline {
         engine_factory: backpressure::EngineFactory,
         restart_budget: u32,
     ) -> Result<Self, AudioError> {
+        let route = asr.map(|(locale,mode)| match mode {
+            AsrMode::Whisper => {
+                let (path,lang) = locale.rsplit_once("::").ok_or_else(|| AudioError::DeviceStart("缺少模型路径和语言".into()))?;
+                Ok(Recognition::Whisper(path.into(),lang.into()))
+            }
+            AsrMode::Service => Err(AudioError::DeviceStart("请先确认音频服务".into())),
+            _ => Ok(Recognition::System(locale, mode)),
+        }).transpose()?;
+        Self::start_configured(source,sink,route,translate,translate_sink,engine_factory,restart_budget)
+    }
+
+    pub(crate) fn start_configured(
+        source: &mut dyn AudioSource,
+        sink: Box<dyn EventSink>,
+        asr: Option<Recognition>,
+        translate: Option<TranslateConfig>,
+        translate_sink: std::sync::Arc<dyn backpressure::TranslateSink>,
+        engine_factory: backpressure::EngineFactory,
+        restart_budget: u32,
+    ) -> Result<Self, AudioError> {
         let kind = source.kind();
         let capture = source.start()?;
         let samples = capture.samples;
@@ -286,22 +317,19 @@ impl Pipeline {
         let health = std::sync::Arc::new(HealthSlot::default());
 
         // 翻译 dispatcher（T03）：embedded / ollama 档启动（off 档 None——final 短路不送翻译）
-        let (translate_tx, translate_dispatcher) = match &translate {
-            Some(cfg) if cfg.engine != EngineKind::Off => {
-                let d = (engine_factory)(cfg.engine, translate_sink)
-                    .map_err(|e| AudioError::DeviceStart(format!("translate dispatcher: {e}")))?;
-                // dispatcher 内部队列入口——通过内部通道转发（保持 AsrEventSink 解耦）
-                let tx = d.new_feeder();
-                (Some(tx), Some(d))
-            }
-            _ => (None, None),
+        let translate_dispatcher = match &translate {
+            Some(cfg) if cfg.engine != EngineKind::Off => Some(
+                (engine_factory)(cfg.engine, translate_sink)
+                    .map_err(|e| AudioError::DeviceStart(format!("translate dispatcher: {e}")))?,
+            ),
+            _ => None,
         };
 
         // 翻译入队端口（T03.5）：ASR sink 与 Pipeline 共享同一实例，
         // swap_translate/disable_translate 原位换通道，音频/ASR 流不中断
-        let feeder = std::sync::Arc::new(Mutex::new(match (&translate, translate_tx.as_ref()) {
-            (Some(cfg), Some(tx)) if cfg.engine != EngineKind::Off => {
-                TranslateFeeder::new(tx.clone(), cfg.source_lang.clone(), cfg.target_lang.clone())
+        let feeder = std::sync::Arc::new(Mutex::new(match (&translate, &translate_dispatcher) {
+            (Some(cfg), Some(d)) => {
+                TranslateFeeder::new(d.new_feeder(), cfg.source_lang.clone(), cfg.target_lang.clone())
             }
             _ => TranslateFeeder::disabled(
                 translate
@@ -313,7 +341,7 @@ impl Pipeline {
         }));
 
         // ASR 消费线程（T02.5）：16k mono 流 → Speech 桥 → partial/final 事件
-        let (sample_tx, asr_worker) = if let Some((locale, mode)) = asr {
+        let (sample_tx, asr_worker) = if let Some(route) = asr {
             let (tx, rx) = mpsc::channel::<Vec<f32>>();
             let thread_stop = std::sync::Arc::clone(&stop);
             let asr_sink: std::sync::Arc<dyn AsrSink> = std::sync::Arc::new(AsrEventSink {
@@ -323,10 +351,17 @@ impl Pipeline {
                 health: std::sync::Arc::clone(&health),
                 translate: std::sync::Arc::clone(&feeder),
             });
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let wait_ready = matches!(&route,Recognition::System(..));
             let worker = thread::Builder::new()
                 .name("ls-asr".into())
-                .spawn(move || run_asr(locale, mode, rx, asr_sink, thread_stop))
+                .spawn(move || run_asr(route, rx, asr_sink, thread_stop, ready_tx))
                 .map_err(|e| AudioError::DeviceStart(format!("spawn asr thread: {e}")))?;
+            if wait_ready {
+                // The capture button must not show a running session after Speech failed.
+                ready_rx.recv().map_err(|_| AudioError::DeviceStart("语音识别线程异常退出".into()))?
+                    .map_err(AudioError::DeviceStart)?;
+            }
             (Some(tx), Some(worker))
         } else {
             (None, None)
@@ -380,8 +415,7 @@ impl Pipeline {
         // 先起新 dispatcher（失败不影响旧链路）
         let new_d = (engine_factory)(cfg.engine, translate_sink)?;
         let new_tx = new_d.new_feeder();
-        // feeder 先换通道：① 新 final 立即走新引擎；② 释放旧通道 sender，
-        //    否则下面 old.stop() 的 join 会等 sender 永远卡死
+        // 先切换入口，新 final 立即走新引擎。随后旧调度器只排空已接受的任务。
         self.feeder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -400,8 +434,7 @@ impl Pipeline {
             .store(true, std::sync::atomic::Ordering::Release);
         // 关闭采样转发端，让 ASR 侧（T02.5 起）也收到流结束
         self.sample_tx.take();
-        // 释放 feeder 通道持有（T03.5：Pipeline 自身也持有一份 Sender clone，
-        // 不释放会让 dispatcher 的 scheduler 等不到断流而 join 卡死）
+        // 停止向翻译入口发送新句。旧入口即使仍有副本，也会在调度器停止时关闭。
         self.feeder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -496,16 +529,19 @@ fn run_pipeline(
             }
             last_heartbeat = Instant::now();
         }
-        match samples.try_recv() {
+        // 新帧到达即唤醒。仅断流时才等满 20ms，以便检查停止标志和心跳。
+        match samples.recv_timeout(Duration::from_millis(20)) {
+            Ok(_) if stop.load(std::sync::atomic::Ordering::Acquire) => break,
             Ok(chunk) => {
                 total_frames += chunk.len() as u64;
+                let current_level = level.push(&chunk, TARGET_RATE);
                 {
                     // 音频到达：更新健康快照（watchdog 帧停滞判据）
                     let mut h = health.inner.lock().unwrap_or_else(|e| e.into_inner());
                     h.last_audio = Some(Instant::now());
                     h.audio_seconds = level.audio_seconds();
                 }
-                if let Some(lvl) = level.push(&chunk, TARGET_RATE) {
+                if let Some(lvl) = current_level {
                     sink.audio_level(AudioLevelPayload { level: lvl });
                 }
                 // 下游分流（T02.5 ASR 桥接管；Err = 下游关闭，忽略）
@@ -513,11 +549,15 @@ fn run_pipeline(
                     let _ = tx.send(chunk);
                 }
             }
-            Err(TryRecvError::Empty) => {
-                // 无数据：小睡避免空转
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(TryRecvError::Disconnected) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    sink.error(ErrorPayload {
+                        code: "audio-stream-closed".into(),
+                        user_hint: "音频设备连接已断开，请检查声音设备后重新开始。".into(),
+                        detail: None,
+                    });
+                }
                 log::info!("pipeline capture stream closed (source={kind_label})");
                 break;
             }
@@ -546,29 +586,27 @@ fn run_pipeline(
 /// 会话续接：final 后/55s 无 final 时 tick 重建（见 asr/system.rs）。
 /// T04 起 whisper 档分流到 asr/whisper.rs（VAD 分段 + 段推理，无 partial）。
 fn run_asr(
-    locale: String,
-    mode: AsrMode,
+    route: Recognition,
     samples: mpsc::Receiver<Vec<f32>>,
     sink: std::sync::Arc<dyn AsrSink>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ready: mpsc::SyncSender<Result<(), String>>,
 ) {
-    // whisper 档：独立引擎循环（模型路径由调用方以 "path::lang" 复合格式传入——
-    // 保持 Pipeline::start 签名不变，:: 做路径分隔符（macOS 路径不含 ::）
-    if mode == AsrMode::Whisper {
-        let (path, lang) = match locale.split_once("::") {
-            Some((p, l)) => (p.to_string(), l.to_string()),
-            None => (locale.clone(), locale),
-        };
-        crate::asr::whisper::run_whisper_asr(path, lang, samples, sink, stop, mode);
-        return;
-    }
+    let (locale,mode) = match route {
+        Recognition::Service(service, language) =>
+            return crate::asr::service::run(service, language, samples, sink, stop),
+        Recognition::Whisper(path, language) =>
+            return crate::asr::whisper::run_whisper_asr(path, language, samples, sink, stop, AsrMode::Whisper),
+        Recognition::System(locale,mode) => (locale,mode),
+    };
     log::info!("asr thread start: locale={locale} mode={}", mode.as_str());
     let mut engine = SystemSpeechEngine::new(&locale, mode, sink);
     if let Err(e) = engine.start_session() {
-        // 启动失败（未授权/语言不支持）：上报一次错误后静默等待 stop/断流退出
         log::error!("asr start_session failed: {e}");
-        engine.report_start_error(&e);
+        let _ = ready.send(Err(e.user_hint()));
+        return;
     } else {
+        if ready.send(Ok(())).is_err() { return; }
         log::info!("asr session started (locale={locale})");
     }
 
@@ -592,7 +630,7 @@ fn run_asr(
         }
         if last_tick.elapsed() >= Duration::from_millis(250) {
             if !engine.tick() {
-                // start_session 失败后的停摆态：等待 stop（不再刷错误）
+                last_tick = Instant::now();
                 continue;
             }
             last_tick = Instant::now();
@@ -1163,13 +1201,72 @@ mod tests {
         fn error(&self, _p: ErrorPayload) {}
     }
 
+    #[test]
+    fn pipeline_forwards_spaced_pcm_and_stops_with_input_still_open() {
+        let (input, samples) = mpsc::channel();
+        let (forward, asr) = mpsc::channel();
+        let stop = StdArc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let health = StdArc::new(HealthSlot::default());
+        let worker_health = health.clone();
+        let worker = thread::spawn(move || {
+            run_pipeline(
+                SourceKind::System,
+                samples,
+                StdArc::new(NoopEventSink),
+                Some(forward),
+                worker_stop,
+                worker_health,
+            )
+        });
+
+        // 模拟 16 kHz 音频每 10 ms 到达一块。只打印时延分布，避免用机器负载判定单测。
+        let producer = thread::spawn(move || {
+            let mut sent = Vec::new();
+            for i in 0..48 {
+                thread::sleep(Duration::from_millis(10));
+                sent.push(Instant::now());
+                input.send(vec![i as f32 / 48.0; 160]).unwrap();
+            }
+            (input, sent)
+        });
+        let mut received = Vec::new();
+        for i in 0..48 {
+            let pcm = asr.recv_timeout(Duration::from_secs(1)).unwrap();
+            received.push(Instant::now());
+            assert_eq!(pcm, [i as f32 / 48.0; 160]);
+        }
+        let (_open, sent) = producer.join().unwrap();
+        stop.store(true, Ordering::Release);
+        // 通道仍在，但停机不能无限等待下一帧。
+        assert_eq!(
+            asr.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        worker.join().unwrap();
+        let mut latency: Vec<_> = received
+            .iter()
+            .zip(sent)
+            .map(|(end, start)| *end - start)
+            .collect();
+        latency.sort_unstable();
+        eprintln!(
+            "48 PCM chunks, 10ms pace: p50={:?}, p95={:?}, max={:?}",
+            latency[23], latency[45], latency[47]
+        );
+        let snapshot = health.inner.lock().unwrap();
+        assert!(!snapshot.running);
+        assert!(snapshot.last_audio.is_some());
+        assert!((snapshot.audio_seconds - 0.48).abs() < 1e-6);
+    }
+
     // ===== Iteration #20 新增：watchdog 故障注入（E-3 自动化）=====
 
     /// 可远程断流的供帧源：供帧线程持有 stop 信号，故障注入 = 置位信号但
     /// **不 drop sender**（模拟 tap IO 线程挂起/设备半死——流活着但没帧，
     /// 与拔设备/内核异常同特征）；恢复 = 重建新源。
     /// 对比 FakeSource/LongSource 的"自然断流"（sender drop → pipeline 线程
-    /// 正常退出、running=false），半死态管道线程空转在 try_recv Empty 分支
+    /// 正常退出、running=false），半死态下 recv_timeout 超时后仍会检查心跳
     /// ——正是 watchdog 要救的场景。
     struct StallSource {
         signal: StdArc<AtomicBool>,

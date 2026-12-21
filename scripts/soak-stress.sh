@@ -10,7 +10,7 @@
 #   1. caffeinate -i 包住 cargo test 进程树（防系统空闲睡眠；进程退出自动解除）
 #   2. cd src-tauri（.cargo/config.toml 的 CXXFLAGS 绕过仅 cwd 在 src-tauri 内生效）
 #   3. STRESS_SECS/STRESS_AUDIO 透传给 stress_smoke（参数语义见 tests/stress_smoke.rs 头注释）
-#   4. 日志 tee 到 ../live-subtitles-plan/artifacts/soak-{ts}-{min}m-{mode}.log
+#   4. 日志 tee 到 ../voxperch-plan/artifacts/soak-{ts}-{min}m-{mode}.log
 #   5. 结束提取 PASS/FAIL 摘要（心跳/音频/翻译/RSS 关键行）
 #   6. 状态文件 soak-{ts}.status：RUNNING → PASS/FAIL/KILLED（供无人值守轮询判活）
 #
@@ -23,7 +23,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PLAN_ARTIFACTS="${REPO_DIR}/../live-subtitles-plan/artifacts"
+PLAN_ARTIFACTS="${REPO_DIR}/../voxperch-plan/artifacts"
 
 MINUTES="${1:-120}"
 AUDIO_MODE="${2:-silent}"

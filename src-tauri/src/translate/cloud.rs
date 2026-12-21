@@ -5,7 +5,7 @@
 //! - **仅发文本**：请求体只有 final 定稿文本与目标语言指令，绝不含音频
 //! - **HTTPS-only**：api_base 非 https:// 直接拒绝
 //! - **key 不落盘、不进命令行**：API key 仅从环境变量读取
-//!   （LIVE_SUBTITLES_CLOUD_API_KEY 优先，回退 OPENAI_API_KEY）；
+//!   （VOXPERCH_CLOUD_API_KEY 优先，回退 OPENAI_API_KEY）；
 //!   curl 走 `-H @file`（0600 临时文件，Translator Drop 时删除），`ps` 看不到 key
 //! - **零新增依赖**：curl 子进程（whisper_model.rs 同模式），OpenAI 兼容 chat/completions
 //!
@@ -65,11 +65,18 @@ impl CloudConfig {
     }
 }
 
-/// 从环境变量读 API key（不落盘红线；两个变量名都空 = 未配置）
+/// 从环境变量读 API key（不落盘红线；全部为空 = 未配置）。
+/// VOXPERCH_CLOUD_API_KEY 优先；兼容旧名 LIVE_SUBTITLES_CLOUD_API_KEY（更名过渡）；
+/// 最后回退 OPENAI_API_KEY。
 pub fn api_key_from_env() -> Option<String> {
-    std::env::var("LIVE_SUBTITLES_CLOUD_API_KEY")
+    std::env::var("VOXPERCH_CLOUD_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("LIVE_SUBTITLES_CLOUD_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| {
             std::env::var("OPENAI_API_KEY")
                 .ok()
@@ -129,7 +136,7 @@ fn parse_response(body: &str) -> Result<String, TranslateError> {
 fn write_key_header_file(key: &str) -> Result<PathBuf, TranslateError> {
     let mut path = std::env::temp_dir();
     path.push(format!(
-        "live-subtitles-cloud-key-{}",
+        "voxperch-cloud-key-{}",
         ulid::Ulid::new()
     ));
     fs::write(&path, format!("Authorization: Bearer {key}\n"))
@@ -159,7 +166,7 @@ impl CloudTranslator {
         let cfg = cfg.normalize()?;
         let key = api_key_from_env().ok_or_else(|| {
             TranslateError::CloudUnavailable(
-                "未配置 API key（环境变量 LIVE_SUBTITLES_CLOUD_API_KEY 或 OPENAI_API_KEY）".into(),
+                "未配置 API key（环境变量 VOXPERCH_CLOUD_API_KEY 或 OPENAI_API_KEY）".into(),
             )
         })?;
         let key_file = write_key_header_file(&key)?;

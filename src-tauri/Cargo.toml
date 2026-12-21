@@ -1,7 +1,7 @@
 [package]
-name = "live-subtitles"
-version = "0.1.0"
-description = "macOS 实时字幕翻译：系统声卡捕获 → 系统 Speech 本机识别 → 内置翻译 → 悬浮双语字幕"
+name = "voxperch"
+version = "0.6.3"
+description = "macOS 实时字幕翻译：系统声卡捕获 → 系统 Speech 本机识别 → Apple 本机翻译 → 悬浮双语字幕"
 authors = ["Frank"]
 edition = "2021"
 rust-version = "1.77"
@@ -9,7 +9,7 @@ rust-version = "1.77"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
-name = "live_subtitles_lib"
+name = "voxperch_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -27,7 +27,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 log = "0.4"
 cidre = "=0.26.2"
 rubato = "0.16"
-# T03 内置翻译：llama.cpp 绑定（Metal 加速，cmake 构建原生库）
+# T03 Apple 本机翻译：llama.cpp 绑定（Metal 加速，cmake 构建原生库）
 llama-cpp-2 = { version = "0.1.156", features = ["metal"] }
 encoding_rs = "0.8"
 # T04 whisper 高精度档：whisper.cpp 绑定（Metal；sys crate 内置 whisper.cpp 源码编译）

@@ -1,74 +1,55 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-
-import { DEFAULT_SETTINGS, type AudioSourceKind } from "@/types";
-import { useSessionStore } from "@/stores/session";
+import { flushPromises, mount } from "@vue/test-utils";
 import { useSettingsStore } from "@/stores/settings";
+import { useSessionStore } from "@/stores/session";
+import AudioSourcePicker from "./AudioSourcePicker.vue";
 
-const invokeMock = vi.fn();
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (...args: unknown[]) => invokeMock(...args),
-}));
-
-import { invoke } from "@tauri-apps/api/core";
-
-/** AudioSourcePicker.pick 的语义测试（镜像其逻辑：store 更新 + 条件 invoke） */
-async function pickSemantics(kind: AudioSourceKind): Promise<void> {
-  const settings = useSettingsStore();
-  const session = useSessionStore();
-  if (settings.audioSource === kind) return;
-  settings.setAudioSource(kind);
-  if (session.state === "running" || session.state === "starting") {
-    try {
-      await invoke("set_audio_source", { source: kind });
-    } catch {
-      session.onError({
-        code: "audio-source-switch-failed",
-        userHint: "切换音频源失败",
-      });
-    }
-  }
-}
-
-describe("audio source picking semantics", () => {
+const picker = (running: boolean, busy = false) => mount(AudioSourcePicker, { props: { running, busy } });
+const mic = '[data-testid="audio-source-mic"]';
+describe("音源切换", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
-    invokeMock.mockReset();
-    invokeMock.mockResolvedValue(undefined);
+    invoke.mockReset().mockResolvedValue(undefined);
   });
 
-  it("默认音频源为 system", () => {
-    expect(DEFAULT_SETTINGS.audioSource).toBe<AudioSourceKind>("system");
+  it("默认系统声音且不会主动请求麦克风", () => {
+    expect(picker(false).get('[data-testid="audio-source-system"]').attributes("aria-pressed")).toBe("true");
+    expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("setAudioSource 更新设置", () => {
-    const settings = useSettingsStore();
-    expect(settings.audioSource).toBe("system");
-    settings.setAudioSource("mic");
-    expect(settings.audioSource).toBe("mic");
+  it("待机时改变下次开始的音源，无需激活设备", async () => {
+    const w = picker(false);
+    await w.get(mic).trigger("click");
+    expect(useSettingsStore().audioSource).toBe("mic");
+    expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("session 非运行态：切源不触发 invoke（下次启动生效）", async () => {
-    const session = useSessionStore();
-    session.setState("idle");
-    await pickSemantics("mic");
-    expect(invokeMock).not.toHaveBeenCalled();
+  it("运行中等待后端切换成功才显示新音源", async () => {
+    const w = picker(true);
+    await w.get(mic).trigger("click");
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("set_audio_source", { source: "mic" });
+    expect(w.get(mic).attributes("aria-pressed")).toBe("true");
+    expect(w.emitted("busy")).toEqual([[true], [false]]);
   });
 
-  it("session running 态：切源触发 set_audio_source", async () => {
-    const session = useSessionStore();
-    session.setState("running");
-    await pickSemantics("mic");
-    expect(invokeMock).toHaveBeenCalledWith("set_audio_source", { source: "mic" });
+  it("运行中切换失败保留原选择，显示具体原因", async () => {
+    invoke.mockRejectedValue("audio-no-input-device|未找到麦克风");
+    const w = picker(true);
+    await w.get(mic).trigger("click");
+    await flushPromises();
+    expect(useSettingsStore().audioSource).toBe("system");
+    expect(useSessionStore().lastError?.userHint).toBe("未找到麦克风");
   });
 
-  it("invoke 失败进入 error 态并携带错误码", async () => {
-    const session = useSessionStore();
-    session.setState("running");
-    invokeMock.mockRejectedValue(new Error("boom"));
-    await pickSemantics("mic");
-    expect(session.state).toBe("error");
-    expect(session.lastError?.code).toBe("audio-source-switch-failed");
+  it("启动期间禁止切源", async () => {
+    const w = picker(true, true);
+    await w.get(mic).trigger("click");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(useSettingsStore().audioSource).toBe("system");
   });
 });

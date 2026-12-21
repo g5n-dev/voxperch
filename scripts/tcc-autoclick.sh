@@ -8,7 +8,7 @@
 # 故可用 UI 脚本代点。
 #
 # 安全设计（防误点无关弹窗）：
-#   1. 只在窗口静态文本同时含 "Live Subtitles" 与（语音识别|Speech）时才点击
+#   1. 只在窗口静态文本同时含 "VoxPerch" 与（语音识别|Speech）时才点击
 #   2. 只点「允许」/「Allow」按钮；找不到目标按钮则本轮跳过继续轮询
 #   3. 点击后确认窗口消失；未消失则报告失败不重试点击
 #   4. 全程只读探测 + 单次点击，不碰其他任何窗口
@@ -19,7 +19,7 @@ set -euo pipefail
 
 DEADLINE=$((SECONDS + 240))   # harness 侧等待 180s，此处给 240s 轮询余量
 
-echo "== TCC 弹窗自动点击（仅匹配 Live Subtitles Speech 授权窗）=="
+echo "== TCC 弹窗自动点击（仅匹配 VoxPerch Speech 授权窗）=="
 
 probe_dialog() {
     # 只读探测 UserNotificationCenter 当前弹窗：静态文本 + 按钮名（无窗返回 NONE）
@@ -61,9 +61,9 @@ while [ $SECONDS -lt $DEADLINE ]; do
     if [ -n "$PROBE" ] && [ "$PROBE" != "NONE" ]; then
         echo "dialog seen: ${PROBE:0:200}"
         # 双条件匹配：应用名 + 权限类型（中/英文系统均兼容）
-        if printf '%s' "$PROBE" | grep -q "Live Subtitles" && \
+        if printf '%s' "$PROBE" | grep -q "VoxPerch" && \
            printf '%s' "$PROBE" | grep -qiE "语音识别|Speech"; then
-            echo ">> matched Live Subtitles Speech dialog, clicking Allow..."
+            echo ">> matched VoxPerch Speech dialog, clicking Allow..."
             CLICK_RESULT="$(click_allow)"
             case "$CLICK_RESULT" in
                 OK)     echo ">> clicked, dialog dismissed"; exit 0 ;;
@@ -72,7 +72,7 @@ while [ $SECONDS -lt $DEADLINE ]; do
                 *)      echo ">> click anomalous: $CLICK_RESULT, keep polling" ;;
             esac
         else
-            echo "FAIL: dialog does not match Live Subtitles Speech" >&2
+            echo "FAIL: dialog does not match VoxPerch Speech" >&2
             exit 1
         fi
     fi

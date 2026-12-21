@@ -14,8 +14,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use live_subtitles_lib::asr::{AsrError, AsrMode, AsrSink};
-use live_subtitles_lib::asr::whisper::WhisperEngine;
+use voxperch_lib::asr::{AsrError, AsrMode, AsrSink};
+use voxperch_lib::asr::whisper::WhisperEngine;
 
 const MODEL: &str = "/tmp/ls-whisper-smoke/ggml-base.bin";
 const WAV: &str = "/tmp/ls-whisper-smoke/sample.wav";
@@ -115,7 +115,7 @@ fn whisper_engine_real_model_smoke() {
     let s2 = Arc::clone(&sink);
     let (_tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
     drop(_tx); // 立即断流 → flush 路径退出
-    live_subtitles_lib::asr::whisper::run_whisper_asr(
+    voxperch_lib::asr::whisper::run_whisper_asr(
         MODEL.to_string(),
         "en".to_string(),
         rx,

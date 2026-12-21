@@ -9,19 +9,38 @@ use crate::audio::SourceKind;
 use crate::pipeline::PipelineSlot;
 use crate::translate::EngineKind;
 
+/// The capture mutex protects both pipeline transitions and test ownership.
+/// A delayed stop must check the ID and tear down the pipeline under one lock.
+#[derive(Default)]
+pub struct CaptureSession {
+    pub test_id: Option<String>,
+}
+
+impl CaptureSession {
+    pub fn accepts(&self, test_id: Option<&str>) -> bool {
+        test_id.is_none() || self.test_id.as_deref() == test_id
+    }
+}
+
 /// 全局应用状态（Builder.manage 挂载）
 pub struct AppState {
     /// 捕获管道（启停互斥由内层 Mutex 保护）
     pub pipeline: PipelineSlot,
+    /// Serializes capture restarts and watchdog recovery across IPC worker threads.
+    pub lifecycle: Mutex<CaptureSession>,
+    pub shortcut_ready: AtomicBool,
     /// 当前选中的音频源（前端切换时更新；管道重启时生效）
     pub source_kind: Mutex<SourceKind>,
     /// 识别语言（BCP 47，如 "zh-CN"；R9 实测后为用户设置项）
     pub asr_locale: Mutex<String>,
     /// 识别模式（system-auto / system-ondevice）
     pub asr_mode: Mutex<AsrMode>,
+    pub whisper_model: Mutex<crate::asr::whisper_model::WhisperModel>,
+    pub audio_service: Mutex<Option<std::sync::Arc<crate::asr::service::AudioService>>>,
+    pub ollama_model: Mutex<String>,
     /// 翻译开关（T03：false = ASR-only，模型不加载）
     pub translate_enabled: Mutex<bool>,
-    /// 翻译引擎档位（T03：embedded 默认 / ollama 增强档 / cloud P2 显式开关）
+    /// 翻译引擎档位
     pub translate_engine: Mutex<EngineKind>,
     /// 目标语言简码（zh/en/ja）
     pub target_lang: Mutex<String>,
@@ -46,21 +65,30 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             pipeline: PipelineSlot::default(),
+            lifecycle: Mutex::new(CaptureSession::default()),
+            shortcut_ready: AtomicBool::new(false),
             source_kind: Mutex::new(SourceKind::System),
-            asr_locale: Mutex::new("zh-CN".to_string()),
-            asr_mode: Mutex::new(AsrMode::SystemAuto),
+            asr_locale: Mutex::new("en-US".to_string()),
+            asr_mode: Mutex::new(AsrMode::SystemOnDevice),
+            whisper_model: Mutex::default(),
+            audio_service: Mutex::default(),
+            ollama_model: Mutex::new("qwen2.5:3b".into()),
             translate_enabled: Mutex::new(true),
-            translate_engine: Mutex::new(EngineKind::Embedded),
+            translate_engine: Mutex::new(EngineKind::Apple),
             target_lang: Mutex::new("zh".to_string()),
             cloud_config: std::sync::Mutex::new(crate::translate::cloud::CloudConfig::default()),
             history: Mutex::new(None),
-            whisper_download: std::sync::Arc::new(crate::asr::whisper_model::DownloadHandle::default()),
+            whisper_download: std::sync::Arc::new(
+                crate::asr::whisper_model::DownloadHandle::default(),
+            ),
             running: AtomicBool::new(false),
         }
     }
 
     /// whisper 下载句柄（命令层/下载线程共享）
-    pub fn whisper_download_arc(&self) -> std::sync::Arc<crate::asr::whisper_model::DownloadHandle> {
+    pub fn whisper_download_arc(
+        &self,
+    ) -> std::sync::Arc<crate::asr::whisper_model::DownloadHandle> {
         std::sync::Arc::clone(&self.whisper_download)
     }
 
@@ -70,6 +98,16 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Ordinary hot switches are serialized as before. A temporary sound
+    /// check keeps its input, offline engine and history policy until stop.
+    pub fn settings_guard(&self) -> Result<std::sync::MutexGuard<'_, CaptureSession>, String> {
+        let session = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if session.test_id.is_some() {
+            return Err("请等试音结束后再调整识别或翻译设置。".into());
+        }
+        Ok(session)
     }
 
     pub fn is_running(&self) -> bool {
@@ -85,10 +123,7 @@ impl AppState {
     }
 
     pub fn set_source_kind(&self, kind: SourceKind) {
-        *self
-            .source_kind
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = kind;
+        *self.source_kind.lock().unwrap_or_else(|e| e.into_inner()) = kind;
     }
 
     pub fn current_asr_locale(&self) -> String {
@@ -99,10 +134,7 @@ impl AppState {
     }
 
     pub fn set_asr_locale(&self, locale: String) {
-        *self
-            .asr_locale
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = locale;
+        *self.asr_locale.lock().unwrap_or_else(|e| e.into_inner()) = locale;
     }
 
     pub fn current_asr_mode(&self) -> AsrMode {
@@ -114,7 +146,10 @@ impl AppState {
     }
 
     pub fn translate_enabled(&self) -> bool {
-        *self.translate_enabled.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .translate_enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_translate_enabled(&self, v: bool) {
@@ -125,7 +160,10 @@ impl AppState {
     }
 
     pub fn current_translate_engine(&self) -> EngineKind {
-        *self.translate_engine.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .translate_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_translate_engine(&self, engine: EngineKind) {
@@ -143,10 +181,7 @@ impl AppState {
     }
 
     pub fn set_target_lang(&self, lang: String) {
-        *self
-            .target_lang
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = lang;
+        *self.target_lang.lock().unwrap_or_else(|e| e.into_inner()) = lang;
     }
 
     /// 云翻译配置快照（T05 P2）
@@ -159,9 +194,6 @@ impl AppState {
 
     /// 云翻译配置更新（normalize 已在命令层校验；失败不落库）
     pub fn set_cloud_config(&self, cfg: crate::translate::cloud::CloudConfig) {
-        *self
-            .cloud_config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = cfg;
+        *self.cloud_config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
     }
 }

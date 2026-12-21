@@ -12,7 +12,7 @@
 //! 下载器（curl -C - 断点续传 + 尺寸/SHA256 双校验）从未真实跑过；
 //! 本机 /tmp/ls-whisper-smoke 已被清理，正好走产线路径补全。
 //!
-//! 模型落位：真实 app data 目录（~/Library/Application Support/com.frank.live-subtitles/models/）
+//! 模型落位：真实 app data 目录（~/Library/Application Support/com.frank.voxperch/models/）
 //! ——与 .app 产线语义一致（whisper_models_dir(app) 的实际指向），下载完成后
 //! 用户点 .app 设置页「下载」会秒过（幂等校验路径），不留脏状态。
 //!
@@ -29,18 +29,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use live_subtitles_lib::asr::whisper_model::{
+use voxperch_lib::asr::whisper_model::{
     cancel_download, model_path, model_ready, start_download, DownloadHandle, DownloadState,
 };
-use live_subtitles_lib::audio::{create_source, SourceKind};
-use live_subtitles_lib::events::{AudioLevelPayload, ErrorPayload, HeartbeatPayload};
-use live_subtitles_lib::pipeline::backpressure::TranslateSink;
-use live_subtitles_lib::pipeline::{EventSink, Pipeline};
+use voxperch_lib::audio::{create_source, SourceKind};
+use voxperch_lib::events::{AudioLevelPayload, ErrorPayload, HeartbeatPayload};
+use voxperch_lib::pipeline::backpressure::TranslateSink;
+use voxperch_lib::pipeline::{EventSink, Pipeline};
 
 /// 翻译侧空 sink（ASR-only 管道占位；与 swap_smoke 模式一致）
 struct NoopTranslate;
 impl TranslateSink for NoopTranslate {
-    fn subtitle_updated(&self, _p: live_subtitles_lib::events::SubtitleUpdatedPayload) {}
+    fn subtitle_updated(&self, _p: voxperch_lib::events::SubtitleUpdatedPayload) {}
     fn error(&self, _p: ErrorPayload) {}
     fn dropped(&self, _id: &str, _reason: &str) {}
 }
@@ -49,7 +49,7 @@ impl TranslateSink for NoopTranslate {
 fn real_app_data() -> PathBuf {
     let home = std::env::var("HOME").expect("HOME");
     PathBuf::from(home)
-        .join("Library/Application Support/com.frank.live-subtitles")
+        .join("Library/Application Support/com.frank.voxperch")
 }
 
 /// 等下载进入终态（Done/Failed/回 Idle=取消）；返回最终 state
@@ -197,8 +197,8 @@ impl EventSink for G5Sink {
     fn heartbeat(&self, _p: HeartbeatPayload) {
         self.beats.fetch_add(1, Ordering::Relaxed);
     }
-    fn subtitle_partial(&self, _p: live_subtitles_lib::events::SubtitlePartialPayload) {}
-    fn subtitle_line(&self, _p: live_subtitles_lib::events::SubtitleLinePayload) {}
+    fn subtitle_partial(&self, _p: voxperch_lib::events::SubtitlePartialPayload) {}
+    fn subtitle_line(&self, _p: voxperch_lib::events::SubtitleLinePayload) {}
     fn error(&self, _p: ErrorPayload) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -224,7 +224,7 @@ fn spawn_silent_loop(secs: u64) {
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_len.to_le_bytes());
     buf.resize(44 + data_len as usize, 0);
-    let path = std::env::temp_dir().join("live-subtitles-dl-silent.wav");
+    let path = std::env::temp_dir().join("voxperch-dl-silent.wav");
     if std::fs::write(&path, &buf).is_err() {
         println!("WARN: 静音 wav 生成失败——音频断言将可能失败");
         return;
@@ -250,7 +250,7 @@ fn whisper_mode_switch_latency_real_tap() {
 
     // whisper 引擎冷加载单独量化（G-5 的主要成本项）
     let t_load = Instant::now();
-    let engine = live_subtitles_lib::asr::whisper::WhisperEngine::load(
+    let engine = voxperch_lib::asr::whisper::WhisperEngine::load(
         &model.to_string_lossy(),
         "en",
     )
@@ -276,10 +276,10 @@ fn whisper_mode_switch_latency_real_tap() {
         fn heartbeat(&self, p: HeartbeatPayload) {
             self.0.heartbeat(p);
         }
-        fn subtitle_partial(&self, p: live_subtitles_lib::events::SubtitlePartialPayload) {
+        fn subtitle_partial(&self, p: voxperch_lib::events::SubtitlePartialPayload) {
             self.0.subtitle_partial(p);
         }
-        fn subtitle_line(&self, p: live_subtitles_lib::events::SubtitleLinePayload) {
+        fn subtitle_line(&self, p: voxperch_lib::events::SubtitleLinePayload) {
             self.0.subtitle_line(p);
         }
         fn error(&self, p: ErrorPayload) {
@@ -293,10 +293,10 @@ fn whisper_mode_switch_latency_real_tap() {
     let mut pipeline = Pipeline::start(
         source.as_mut(),
         Box::new(S(sink2)),
-        Some((asr_code, live_subtitles_lib::asr::AsrMode::Whisper)),
+        Some((asr_code, voxperch_lib::asr::AsrMode::Whisper)),
         None, // ASR-only（G-5 焦点是档位切换时效，翻译链路 D-3 已自动化）
         Arc::new(NoopTranslate),
-        Box::new(|_e, _s| Err(live_subtitles_lib::translate::TranslateError::Cancelled)),
+        Box::new(|_e, _s| Err(voxperch_lib::translate::TranslateError::Cancelled)),
     )
     .expect("pipeline start (whisper)");
 
@@ -347,10 +347,10 @@ fn whisper_mode_switch_latency_real_tap() {
         fn heartbeat(&self, p: HeartbeatPayload) {
             self.0.heartbeat(p);
         }
-        fn subtitle_partial(&self, p: live_subtitles_lib::events::SubtitlePartialPayload) {
+        fn subtitle_partial(&self, p: voxperch_lib::events::SubtitlePartialPayload) {
             self.0.subtitle_partial(p);
         }
-        fn subtitle_line(&self, p: live_subtitles_lib::events::SubtitleLinePayload) {
+        fn subtitle_line(&self, p: voxperch_lib::events::SubtitleLinePayload) {
             self.0.subtitle_line(p);
         }
         fn error(&self, p: ErrorPayload) {
@@ -361,10 +361,10 @@ fn whisper_mode_switch_latency_real_tap() {
     let mut pipeline2 = Pipeline::start(
         source2.as_mut(),
         Box::new(S2(sink_b2)),
-        Some((asr_code2, live_subtitles_lib::asr::AsrMode::Whisper)),
+        Some((asr_code2, voxperch_lib::asr::AsrMode::Whisper)),
         None,
         Arc::new(NoopTranslate),
-        Box::new(|_e, _s| Err(live_subtitles_lib::translate::TranslateError::Cancelled)),
+        Box::new(|_e, _s| Err(voxperch_lib::translate::TranslateError::Cancelled)),
     )
     .expect("pipeline restart (whisper)");
     {

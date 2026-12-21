@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="NAudio.Core" Version="2.2.1" />
+    <Compile Include="../LoopbackStream.cs" Link="LoopbackStream.cs" />
+    <Compile Include="../MeetingNotes.cs" Link="MeetingNotes.cs" />
+    <Compile Include="../BridgeJson.cs" Link="BridgeJson.cs" />
+    <Compile Include="../PermissionGuide.cs" Link="PermissionGuide.cs" />
+  </ItemGroup>
+</Project>

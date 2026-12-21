@@ -71,4 +71,15 @@ describe("settings store (T05)", () => {
     await settings.init();
     expect(settings.fontSize).toBe(16);
   });
+
+  it.each([
+    [{ translateEngine: "embedded" }, "apple"],
+    [{ translateEngine: "embedded", version: 1 }, "embedded"],
+    [{ translateEngine: "ollama" }, "ollama"],
+  ])("恢复翻译引擎 %o → %s", async (stored, expected) => {
+    window.localStorage.setItem("settings.json:settings", JSON.stringify(stored));
+    const settings = useSettingsStore();
+    await settings.init();
+    expect(settings.translateEngine).toBe(expected);
+  });
 });

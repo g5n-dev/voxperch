@@ -1,6 +1,6 @@
 //! P0 自测量 harness（Run #15）：M1 核心指标首次 .app 内自动化。
 //!
-//! 触发方式：`open --env LS_SMOKE_MEASURE=1 --stdout <log> --stderr <log> <app>`
+//! 触发方式：`open --env VP_SMOKE_MEASURE=1 --stdout <log> --stderr <log> <app>`
 //! （lib.rs run() 入口最先分流进来；scripts/p0-measure.sh 一键封装）
 //!
 //! 覆盖人工清单 P0 路径（manual-verification-checklist.md）：
@@ -37,7 +37,7 @@ const SILENCE_RMS: f32 = 1e-3;
 
 /// 是否被要求进入自测量模式（lib.rs run() 入口调用）
 pub fn should_run() -> bool {
-    std::env::var("LS_SMOKE_MEASURE")
+    std::env::var("VP_SMOKE_MEASURE")
         .map(|v| v.trim() == "1")
         .unwrap_or(false)
 }
@@ -174,7 +174,7 @@ pub fn looks_translated_to_english(text: &str) -> bool {
 const SPEECH_TEXT: &str = "今天我们讨论实时字幕系统的性能表现";
 
 fn write_speech_audio() -> std::io::Result<(std::path::PathBuf, &'static str)> {
-    let path = std::env::temp_dir().join("live-subtitles-p0-speech.aiff");
+    let path = std::env::temp_dir().join("voxperch-p0-speech.aiff");
     let status = std::process::Command::new("say")
         .args(["-v", "Tingting", "-o"])
         .arg(&path)
@@ -190,8 +190,8 @@ fn write_speech_audio() -> std::io::Result<(std::path::PathBuf, &'static str)> {
 
 /// 入口（lib.rs run() 在 Builder 之前调用）。永不返回：报告落盘后 _exit。
 pub fn run_measure_and_exit() -> ! {
-    let report_dir = std::env::var("LS_SMOKE_REPORT_DIR").unwrap_or_else(|_| {
-        "/Users/frank/workplace/Her/live-subtitles-plan/artifacts".to_string()
+    let report_dir = std::env::var("VP_SMOKE_REPORT_DIR").unwrap_or_else(|_| {
+        "/Users/frank/workplace/Her/voxperch-plan/artifacts".to_string()
     });
     let started = chrono::Utc::now();
     let mut report = serde_json::json!({
@@ -224,7 +224,7 @@ pub fn run_measure_and_exit() -> ! {
     if auth != crate::asr::system::AuthStatus::Authorized {
         report["result"] = "WAIT_USER".into();
         let reason = match auth {
-            crate::asr::system::AuthStatus::Denied => "speech-auth-denied: 已被拒绝。请系统设置 → 隐私与安全性 → 语音识别 → 开启 Live Subtitles 后重跑 scripts/p0-measure.sh".to_string(),
+            crate::asr::system::AuthStatus::Denied => "speech-auth-denied: 已被拒绝。请系统设置 → 隐私与安全性 → 语音识别 → 开启 VoxPerch 后重跑 scripts/p0-measure.sh".to_string(),
             crate::asr::system::AuthStatus::Restricted => "speech-auth-restricted: 系统策略限制（家长控制/MDM），需解除后重跑".to_string(),
             _ => "speech-auth-notDetermined: 180s 内未在系统弹窗点击授权，重跑 scripts/p0-measure.sh 再试一次".to_string(),
         };

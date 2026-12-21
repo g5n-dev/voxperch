@@ -24,7 +24,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Swift 桥源文件（相对本 build.rs 所在 crate 根）
-const SWIFT_SOURCES: &[&str] = &["swift/SpeechAsrBridge.swift"];
+const SWIFT_SOURCES: &[&str] = &[
+    "swift/SpeechAsrBridge.swift",
+    "swift/SpeechPunctuation.swift",
+    "swift/AppleTranslationBridge.swift",
+    "swift/CaptionTransition.swift",
+    "swift/CaptionEntities.swift",
+    "swift/NotesBridge.swift",
+    "swift/CalendarBridge.swift",
+    "swift/PermissionGuide.swift",
+    "swift/MicrophoneAccess.swift",
+    "swift/AudioService.swift",
+];
 
 fn run_or_panic(cmd: &mut Command, what: &str) {
     let status = cmd
@@ -65,14 +76,17 @@ fn link_swift_sdk_dir(out_dir: &Path) {
         panic!("copy {} -> {}: {e}", sdk_tbd.display(), out_tbd.display())
     });
     println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-search=native={}", swift_dir.display());
 }
 
 /// Swift 桥静态库：swiftc -emit-object → libtool -static（T02.5 PoC 验证链路）
 fn build_speech_bridge(out_dir: &Path, crate_dir: &Path) -> PathBuf {
-    let lib = out_dir.join("libls_speech_bridge.a");
+    let lib = out_dir.join("libvp_speech_bridge.a");
     // 源码不变则跳过重编（swiftc 全量编译 ~1s，libtool 打包 <0.1s）
     let newest_src = SWIFT_SOURCES
         .iter()
+        .copied()
+        .chain(std::iter::once("build.rs"))
         .map(|s| {
             let p = crate_dir.join(s);
             (
@@ -94,7 +108,7 @@ fn build_speech_bridge(out_dir: &Path, crate_dir: &Path) -> PathBuf {
     let obj = out_dir.join("speech_bridge.o");
     let mut swiftc = Command::new("swiftc");
     swiftc
-        .args(["-O", "-parse-as-library", "-emit-object"])
+        .args(["-O", "-whole-module-optimization", "-parse-as-library", "-emit-object"])
         .arg("-target")
         .arg("arm64-apple-macos14.2") // 架构最低版本线（Process Tap 同线）
         .arg("-o")
@@ -102,7 +116,7 @@ fn build_speech_bridge(out_dir: &Path, crate_dir: &Path) -> PathBuf {
     for s in SWIFT_SOURCES {
         swiftc.arg(crate_dir.join(s));
     }
-    run_or_panic(&mut swiftc, "swiftc SpeechAsrBridge");
+    run_or_panic(&mut swiftc, "swiftc bridges");
 
     run_or_panic(
         Command::new("libtool")
@@ -128,9 +142,19 @@ fn main() {
             "cargo:rustc-link-search=native={}",
             bridge.parent().expect("bridge parent").display()
         );
-        println!("cargo:rustc-link-lib=static=ls_speech_bridge");
+        println!("cargo:rustc-link-lib=static=vp_speech_bridge");
         println!("cargo:rustc-link-lib=framework=Speech");
+        println!("cargo:rustc-link-lib=framework=NaturalLanguage");
+        println!("cargo:rustc-link-lib=dylib=swiftNaturalLanguage");
         println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=WebKit");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        println!("cargo:rustc-link-lib=framework=EventKit");
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,FoundationModels");
+        println!("cargo:rustc-link-lib=framework=SwiftUI");
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,Translation");
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,_Translation_SwiftUI");
         // Swift 运行时（macOS 26 shared cache；显式声明让链接器保留符号）。
         // swift_Concurrency 必须显式声明：仅靠 speech_bridge.o 的 autolink 指令时，
         // ld 会拾取 CLT 资源目录 usr/lib/swift-5.5/macosx 的 install_name=@rpath
@@ -156,7 +180,9 @@ fn main() {
         }
 
         println!("cargo:rerun-if-changed=build.rs");
-        println!("cargo:rerun-if-changed=swift/SpeechAsrBridge.swift");
+        for source in SWIFT_SOURCES {
+            println!("cargo:rerun-if-changed={source}");
+        }
         println!("cargo:rerun-if-changed=Info.plist");
         println!("cargo:rustc-link-arg=-Wl,-headerpad_max_install_names");
     }

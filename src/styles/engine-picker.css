@@ -1,0 +1,131 @@
+/* Shared by the speech and translation preferences. */
+.engine-picker {
+  --accent: #74d8ff;
+  --subtle: #9cacc1;
+  --edge: #2d3847;
+  margin: 0 0 20px;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+  container-type: inline-size;
+  color-scheme: dark;
+  color: #edf3fb;
+}
+.engine-picker legend {
+  width: 100%;
+  padding: 0 0 9px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.engine-picker legend svg {
+  display: inline-block;
+  margin-right: 8px;
+  vertical-align: -4px;
+  color: var(--accent);
+}
+.engine-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding-inline: 13px;
+  background: #171e28;
+  border: 1px solid var(--edge);
+}
+.engine-row:first-of-type {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+.engine-row + .engine-row {
+  border-top: 0;
+}
+.engine-row:last-of-type {
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+}
+.engine-row label {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 16px 145px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding-block: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.engine-row input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  appearance: none;
+  border-radius: 50%;
+  border: 1.5px solid #79899d;
+  background: #10161e;
+  cursor: inherit;
+}
+.engine-row input:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 3px #10161e;
+}
+.engine-row label:hover input:enabled {
+  border-color: var(--accent);
+}
+.engine-row label:has(:disabled) {
+  cursor: default;
+  color: var(--subtle);
+}
+.engine-row input:disabled {
+  opacity: 0.65;
+}
+.engine-row small {
+  color: var(--subtle);
+  font-size: 12px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.engine-picker button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  border-radius: 9px;
+  border: 1px solid #35485a;
+  color: var(--accent);
+  background: #1c2a38;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.engine-picker button:enabled:hover {
+  background: #233749;
+  border-color: var(--accent);
+}
+.engine-picker :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@container (max-width: 480px) {
+  .engine-row {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+  .engine-row label {
+    grid-template-columns: 16px minmax(0, 1fr);
+    gap: 1px 8px;
+  }
+  .engine-row small {
+    grid-column: 2;
+  }
+  .engine-picker button {
+    min-height: 38px;
+    padding-inline: 8px;
+  }
+}

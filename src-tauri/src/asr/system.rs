@@ -1,13 +1,6 @@
-//! 系统 Speech 引擎（T02.5）：调 Swift 桥（swift/SpeechAsrBridge.swift），
-//! partial/final 双通道分发、final 后会话续接、55s 上限自动重建、语言能力枚举。
-//!
-//! 线程模型：
-//! - 管道线程：append_audio / tick / start_session / stop
-//! - Speech 框架线程：trampoline 回调 → 立即转发 AsrSink（轻量、线程安全）
-//!
-//! 会话续接（关键）：SFSpeechAudioBufferRecognitionRequest 在 isFinal 后 task
-//! 即结束，后续 append 无效——final 回调置 final_seen 标志，管道线程下一轮
-//! tick 重建会话。55s 无 final 防御性重建（Speech 长会话 1100 错误规避）。
+//! macOS 本机识别。SpeechAnalyzer 的一句定稿不会终止会话，旧版
+//! SFSpeechRecognizer 则必须在 final 后续接。两种路径都禁止服务器识别。
+//! Rust 管道线程串行拥有会话句柄，Swift 在 stop 返回前断开所有回调。
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,15 +20,19 @@ unsafe extern "C" {
     fn ls_asr_wait_authorization(wait_secs: f64) -> i32;
     fn ls_asr_locale_list_json() -> *mut c_char;
     fn ls_asr_locale_ondevice(locale_id: *const c_char) -> i32;
+    fn ls_asr_uses_analyzer(locale_id: *const c_char) -> bool;
+    fn ls_asr_asset_status(locale_id: *const c_char) -> i32;
+    fn ls_asr_prepare(locale_id: *const c_char) -> i32;
     fn ls_asr_start(
         locale_id: *const c_char,
-        on_device_only: bool,
+        use_analyzer: bool,
         on_text: LsTextCallback,
         on_error: LsErrorCallback,
         ctx: *mut c_void,
+        out_session: *mut *mut c_void,
     ) -> i32;
-    fn ls_asr_append_audio(samples: *const f32, count: i64);
-    fn ls_asr_stop();
+    fn ls_asr_append_audio(session: *mut c_void, samples: *const f32, count: usize);
+    fn ls_asr_stop(session: *mut c_void);
     fn free(p: *mut c_char);
 }
 
@@ -94,9 +91,11 @@ pub struct LocaleCapability {
     pub id: String,
     #[serde(rename = "onDevice")]
     pub on_device: bool,
+    #[serde(rename = "usesAnalyzer")]
+    pub uses_analyzer: bool,
 }
 
-/// 枚举全部 supported locales 的本机识别能力（Swift 侧进程级缓存）
+/// 枚举本机识别和可下载的语言。下载结束时 Swift 会刷新已安装列表。
 pub fn locale_capabilities() -> Vec<LocaleCapability> {
     unsafe {
         let ptr = ls_asr_locale_list_json();
@@ -119,12 +118,66 @@ pub fn locale_ondevice(locale_id: &str) -> Option<bool> {
     }
 }
 
-// ===== 回调上下文（Swift ctx 裸指针指向的堆对象；引擎 Drop 时释放）=====
+/// 已有 SpeechAnalyzer 本机语言包时无需旧版 SFSpeechRecognizer 授权。
+pub fn uses_analyzer(locale_id: &str) -> bool {
+    CString::new(locale_id).is_ok_and(|id| unsafe { ls_asr_uses_analyzer(id.as_ptr()) })
+}
+
+/// SpeechTranscriber 的资源状态。旧版接口是否也能本机识别由 locale_ondevice 单独返回。
+pub fn speech_asset_status(locale: &str) -> &'static str {
+    let Ok(id) = CString::new(locale) else {
+        return "unsupported";
+    };
+    match unsafe { ls_asr_asset_status(id.as_ptr()) } {
+        0 => "installed",
+        1 => "supported",
+        2 => "downloading",
+        3 => "unsupported",
+        _ => "unavailable",
+    }
+}
+
+fn install_result(code: i32) -> Result<(), String> {
+    let hint = match code {
+        0 => return Ok(()),
+        2 => "正在下载该语言的识别资源，请稍候。",
+        3 => "系统暂不提供该语言的识别资源，可以切换到 Whisper。",
+        4 => {
+            "本机暂时无法下载识别资源，请在「系统设置 → 键盘 → 听写」中检查语言，或切换到 Whisper。"
+        }
+        6 => "系统为应用预留的语言数量已达上限。请选已安装的语言，或切换到 Whisper。",
+        7 => "等待识别资源下载超时。请检查网络和剩余空间，稍后查看语言状态。",
+        _ => "识别资源尚未安装。请检查网络和剩余空间，或在「系统设置 → 键盘 → 听写」中检查语言。",
+    };
+    Err(hint.into())
+}
+
+/// 仅通过显式的下载按钮触发。系统负责下载，成功后刷新 asr_status 和 asr_locales。
+#[tauri::command]
+pub async fn prepare_apple_speech(locale: String) -> Result<(), String> {
+    let id = CString::new(locale).map_err(|_| "识别语言无效".to_owned())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        install_result(unsafe { ls_asr_prepare(id.as_ptr()) })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
 struct CtxBox {
     sink: Arc<dyn AsrSink>,
-    /// final 已到达（管道线程消费后清零并重建会话）
-    final_seen: Arc<AtomicBool>,
+    continuous: bool,
+    final_seen: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl CtxBox {
+    fn needs_restart(&self, elapsed: Duration) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            // Limit retry frequency if a system service fails immediately.
+            return elapsed >= Duration::from_secs(2);
+        }
+        !self.continuous && (self.final_seen.load(Ordering::Acquire) || elapsed >= SESSION_CAP)
+    }
 }
 
 unsafe extern "C" fn trampoline_text(kind: i32, text: *const c_char, ctx: *mut c_void) {
@@ -134,9 +187,11 @@ unsafe extern "C" fn trampoline_text(kind: i32, text: *const c_char, ctx: *mut c
     let cbx = &*(ctx as *const CtxBox);
     let text = CStr::from_ptr(text).to_string_lossy().into_owned();
     if kind == 1 {
-        cbx.sink.final_result(&text);
+        if !text.trim().is_empty() {
+            cbx.sink.final_result(&text);
+        }
         cbx.final_seen.store(true, Ordering::Release);
-    } else {
+    } else if !text.trim().is_empty() {
         cbx.sink.partial(&text);
     }
 }
@@ -159,6 +214,7 @@ unsafe extern "C" fn trampoline_error(code: i32, detail: *const c_char, ctx: *mu
         other => AsrError::UnknownCode(other),
     };
     cbx.sink.asr_error(&err);
+    cbx.failed.store(true, Ordering::Release);
 }
 
 // ===== 引擎 =====
@@ -168,106 +224,100 @@ const SESSION_CAP: Duration = Duration::from_secs(55);
 
 pub struct SystemSpeechEngine {
     locale: String,
-    #[allow(dead_code)] // AsrMode 保留给档位路由（whisper M2）；当前两档都强制本机
-    mode: AsrMode,
-    sink: Arc<dyn AsrSink>,
-    final_seen: Arc<AtomicBool>,
-    /// CtxBox 堆指针（Drop 时释放；trampoline 只读借用）
-    ctx: *mut CtxBox,
+    ctx: Arc<CtxBox>,
+    session: *mut c_void,
     session_started: Instant,
-    stopped: bool,
 }
 
-// ctx 裸指针独占于引擎实例（start/stop 串行）；sink 跨线程回调由 AsrSink: Send 约束
-unsafe impl Send for SystemSpeechEngine {}
-
 impl SystemSpeechEngine {
-    pub fn new(locale: &str, mode: AsrMode, sink: Arc<dyn AsrSink>) -> Self {
-        let final_seen = Arc::new(AtomicBool::new(false));
+    pub fn new(locale: &str, _mode: AsrMode, sink: Arc<dyn AsrSink>) -> Self {
         Self {
             locale: locale.to_string(),
-            mode,
-            sink: Arc::clone(&sink),
-            final_seen,
-            ctx: std::ptr::null_mut(),
+            ctx: Arc::new(CtxBox {
+                sink,
+                continuous: uses_analyzer(locale),
+                final_seen: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            }),
+            session: std::ptr::null_mut(),
             session_started: Instant::now(),
-            stopped: true,
         }
     }
 
-    /// 分配回调上下文并开首个识别会话
     pub fn start_session(&mut self) -> Result<(), AsrError> {
-        if self.ctx.is_null() {
-            let cbx = Box::new(CtxBox {
-                sink: Arc::clone(&self.sink),
-                final_seen: Arc::clone(&self.final_seen),
-            });
-            self.ctx = Box::into_raw(cbx);
-        }
-        let c_locale = CString::new(self.locale.clone())
+        self.stop();
+        let c_locale = CString::new(self.locale.as_str())
             .map_err(|_| AsrError::UnsupportedLocale(self.locale.clone()))?;
+        // Clear signals before calling Swift, which can call back during start.
+        self.ctx.final_seen.store(false, Ordering::Release);
+        self.ctx.failed.store(false, Ordering::Release);
         let rc = unsafe {
             ls_asr_start(
                 c_locale.as_ptr(),
-                true, // 安全红线：绝不回退服务器识别
+                self.ctx.continuous,
                 trampoline_text,
                 trampoline_error,
-                self.ctx as *mut c_void,
+                Arc::as_ptr(&self.ctx).cast_mut().cast(),
+                &mut self.session,
             )
         };
         match rc {
             0 => {
-                self.stopped = false;
                 self.session_started = Instant::now();
-                self.final_seen.store(false, Ordering::Release);
+                log::info!(
+                    "asr: using {}",
+                    if self.ctx.continuous {
+                        "SpeechAnalyzer"
+                    } else {
+                        "SFSpeechRecognizer (on device)"
+                    }
+                );
                 Ok(())
             }
-            1 => Err(AsrError::NotAuthorized(unsafe { ls_asr_authorization_status() })),
+            1 => Err(AsrError::NotAuthorized(unsafe {
+                ls_asr_authorization_status()
+            })),
             2 => Err(AsrError::UnsupportedLocale(self.locale.clone())),
             3 => Err(AsrError::NotOnDevice(self.locale.clone())),
-            4 => Err(AsrError::SessionFailed("start failed".into())),
+            4 => Err(AsrError::SessionStartFailed),
             other => Err(AsrError::UnknownCode(other)),
         }
     }
 
-    /// start_session 失败显式上报（失败路径不经 Swift 回调通道）
     pub fn report_start_error(&self, e: &AsrError) {
-        self.sink.asr_error(e);
+        self.ctx.sink.asr_error(e);
     }
 
-    /// 灌入音频（f32/16k/mono；管道线程调用）
     pub fn append_audio(&mut self, chunk: &[f32]) {
-        if self.stopped || chunk.is_empty() {
+        if self.session.is_null() || chunk.is_empty() {
             return;
         }
-        unsafe { ls_asr_append_audio(chunk.as_ptr(), chunk.len() as i64) };
+        if !self.ctx.continuous && self.ctx.final_seen.load(Ordering::Acquire) && !self.tick() {
+            return;
+        }
+        unsafe { ls_asr_append_audio(self.session, chunk.as_ptr(), chunk.len()) };
     }
 
-    /// 会话维护（管道线程周期调用）：final 后续接；55s 上限重建；返回 false = 已停止
+    /// Pipeline heartbeat. Only legacy recognition tasks have a 55 second cap.
     pub fn tick(&mut self) -> bool {
-        if self.stopped {
+        if self.session.is_null() {
             return false;
         }
-        let need_rebuild = self.final_seen.swap(false, Ordering::AcqRel)
-            || self.session_started.elapsed() > SESSION_CAP;
-        if need_rebuild {
-            if self.session_started.elapsed() > SESSION_CAP {
-                log::info!("asr: session rebuild (55s cap)");
-            }
-            unsafe { ls_asr_stop() };
+        if self.ctx.needs_restart(self.session_started.elapsed()) {
             if let Err(e) = self.start_session() {
-                self.sink.asr_error(&e);
+                self.report_start_error(&e);
                 return false;
             }
         }
         true
     }
 
-    /// 停止引擎（幂等）
     pub fn stop(&mut self) {
-        if !self.stopped {
-            self.stopped = true;
-            unsafe { ls_asr_stop() };
+        if !self.session.is_null() {
+            // Callback invalidation in Swift is synchronous. No late result can
+            // use ctx after its Arc is released or enter the next session.
+            unsafe { ls_asr_stop(self.session) };
+            self.session = std::ptr::null_mut();
         }
     }
 }
@@ -275,10 +325,6 @@ impl SystemSpeechEngine {
 impl Drop for SystemSpeechEngine {
     fn drop(&mut self) {
         self.stop();
-        if !self.ctx.is_null() {
-            unsafe { drop(Box::from_raw(self.ctx)) };
-            self.ctx = std::ptr::null_mut();
-        }
     }
 }
 
@@ -294,5 +340,120 @@ mod tests {
         assert_eq!(AuthStatus::from_raw(3), Some(AuthStatus::Authorized));
         assert_eq!(AuthStatus::from_raw(99), None);
         assert_eq!(AuthStatus::Authorized.as_str(), "authorized");
+    }
+
+    #[test]
+    fn speech_asset_requires_verified_install_and_explains_fallback() {
+        assert!(install_result(0).is_ok());
+        for code in [1, 2, 3, 4, 5, 6, 7, 99] {
+            assert!(install_result(code).is_err());
+        }
+        assert!(install_result(4).unwrap_err().contains("听写"));
+        assert!(install_result(6).unwrap_err().contains("上限"));
+        assert_eq!(speech_asset_status("ja\0JP"), "unsupported");
+    }
+
+    #[derive(Default)]
+    struct Transcript {
+        finals: std::sync::Mutex<Vec<String>>,
+        partials: std::sync::Mutex<Vec<String>>,
+        errors: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl AsrSink for Transcript {
+        fn partial(&self, text: &str) {
+            self.partials.lock().unwrap().push(text.to_string());
+        }
+        fn final_result(&self, text: &str) {
+            self.finals.lock().unwrap().push(text.to_string());
+        }
+        fn asr_error(&self, err: &AsrError) {
+            self.errors.lock().unwrap().push(err.to_string());
+        }
+    }
+
+    #[test]
+    fn analyzer_accepts_multiple_finals_and_only_restarts_on_failure() {
+        for continuous in [true, false] {
+            let output = Arc::new(Transcript::default());
+            let ctx = CtxBox {
+                sink: output.clone(),
+                continuous,
+                final_seen: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            };
+            let ptr = std::ptr::from_ref(&ctx).cast_mut().cast();
+            assert_eq!(ctx.needs_restart(SESSION_CAP), !continuous);
+            unsafe {
+                trampoline_text(0, c"live".as_ptr(), ptr);
+                trampoline_text(1, c"first".as_ptr(), ptr);
+                trampoline_text(1, c"  ".as_ptr(), ptr);
+                trampoline_text(1, c"second".as_ptr(), ptr);
+            }
+            assert_eq!(*output.partials.lock().unwrap(), ["live"]);
+            assert_eq!(*output.finals.lock().unwrap(), ["first", "second"]);
+            assert_eq!(ctx.needs_restart(Duration::ZERO), !continuous);
+            unsafe { trampoline_error(4, c"speech".as_ptr(), ptr) };
+            assert_eq!(output.errors.lock().unwrap().len(), 1);
+            assert!(!ctx.needs_restart(Duration::ZERO));
+            assert!(ctx.needs_restart(Duration::from_secs(2)));
+        }
+    }
+
+    // Offline integration probe. Supply 16 kHz mono, signed little-endian PCM
+    // containing two spoken sentences with silence between and after them.
+    #[test]
+    #[ignore = "requires macOS 26, installed speech and translation assets, and VP_TEST_PCM"]
+    fn analyzer_to_apple_translation() {
+        use crate::translate::{apple::AppleTranslator, TranslationRequest, Translator};
+        let locale = std::env::var("VP_TEST_LOCALE").unwrap_or_else(|_| "en-US".into());
+        let source = crate::translate::derive_source_lang(&locale);
+        let target = if source == "zh" { "en" } else { "zh" };
+        let pcm = std::fs::read(std::env::var("VP_TEST_PCM").unwrap()).unwrap();
+        let output = Arc::new(Transcript::default());
+        assert!(uses_analyzer(&locale));
+        assert_eq!(locale_ondevice(&locale), Some(true));
+        assert!(locale_capabilities()
+            .iter()
+            .any(|c| c.id == locale && c.on_device && c.uses_analyzer));
+        let mut engine = SystemSpeechEngine::new(&locale, AsrMode::SystemOnDevice, output.clone());
+        engine.start_session().unwrap();
+        let started = Instant::now();
+        for bytes in pcm.chunks(1600) {
+            let chunk: Vec<f32> = bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                .collect();
+            engine.append_audio(&chunk);
+            assert!(engine.tick());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while output.finals.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        engine.stop();
+        assert!(output.errors.lock().unwrap().is_empty());
+        let finals = output.finals.lock().unwrap().clone();
+        eprintln!(
+            "After {:?}, partials: {:?}, finals: {:?}",
+            started.elapsed(),
+            output.partials.lock().unwrap(),
+            finals
+        );
+        assert!(!output.partials.lock().unwrap().is_empty());
+        assert_eq!(finals.len(), 2);
+        for text in finals {
+            let translated = AppleTranslator
+                .translate(&TranslationRequest {
+                    line_id: String::new(),
+                    source_lang: source.clone(),
+                    target_lang: target.into(),
+                    text: text.clone(),
+                })
+                .unwrap();
+            eprintln!("{text} => {translated}");
+            assert!(!translated.is_empty() && translated != text);
+        }
     }
 }

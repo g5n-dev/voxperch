@@ -11,8 +11,8 @@
 //! llama.cpp 推理不可安全中断：超时"放弃"而非"打断"——旧线程的迟到结果经已关闭的
 //! 回复通道自然丢弃，不会重复回填。
 
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -73,9 +73,82 @@ pub type EngineFactory = Box<
         + Send,
 >;
 
+struct Pending {
+    requests: VecDeque<TranslationRequest>,
+    closed: bool,
+}
+
+/// 所有入口共用一份等待队列。调度器取走一条后才启动翻译，翻译期间不持锁。
+struct Inbox {
+    pending: Mutex<Pending>,
+    wake: Condvar,
+    events: mpsc::Sender<WorkerEvent>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Inbox {
+    fn next(&self) -> Option<TranslationRequest> {
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .wake
+            .wait_while(guard, |p| !p.closed && p.requests.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        // 已关闭时仍排空关闭前接受的任务。此后不会再有新任务。
+        pending.requests.pop_front()
+    }
+
+    fn close(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.wake.notify_one();
+    }
+}
+
+/// 可克隆的入队端。旧订阅持有的句柄不延长调度器、事件线程和历史库的生命周期。
+#[derive(Clone)]
+pub struct TranslationSender(Weak<Inbox>);
+
+impl TranslationSender {
+    pub fn send(
+        &self,
+        request: TranslationRequest,
+    ) -> Result<(), mpsc::SendError<TranslationRequest>> {
+        let Some(inbox) = self.0.upgrade() else {
+            return Err(mpsc::SendError(request));
+        };
+        let evicted = {
+            let mut pending = inbox.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.closed {
+                return Err(mpsc::SendError(request));
+            }
+            let old = if pending.requests.len() == QUEUE_DEPTH {
+                inbox
+                    .dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pending.requests.pop_front()
+            } else {
+                None
+            };
+            pending.requests.push_back(request);
+            old
+        };
+        inbox.wake.notify_one();
+        // 出锁后仅递交事件，日志和所有外部回调均由 emit 线程执行。
+        if let Some(old) = evicted {
+            let _ = inbox.events.send(WorkerEvent::Dropped {
+                line_id: old.line_id,
+                reason: "queue-overflow",
+            });
+        }
+        Ok(())
+    }
+}
+
 /// 翻译调度器：final 入队口 + 状态查询；Drop 自动停全部线程
 pub struct TranslateDispatcher {
-    tx: Option<mpsc::Sender<TranslationRequest>>,
+    tx: Option<TranslationSender>,
     worker: Option<JoinHandle<()>>,
     dropped: Arc<std::sync::atomic::AtomicU64>,
     engine: EngineKind,
@@ -88,12 +161,21 @@ impl TranslateDispatcher {
         T: Translator + Send + 'static,
         F: FnOnce() -> Result<T, TranslateError> + Send + Clone + 'static,
     {
-        let (tx, rx) = mpsc::channel::<TranslationRequest>();
+        let (events, ev_rx) = mpsc::channel();
         let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let dropped2 = Arc::clone(&dropped);
+        let inbox = Arc::new(Inbox {
+            pending: Mutex::new(Pending {
+                requests: VecDeque::with_capacity(QUEUE_DEPTH),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            events,
+            dropped: Arc::clone(&dropped),
+        });
+        let tx = TranslationSender(Arc::downgrade(&inbox));
         let worker = thread::Builder::new()
             .name("ls-translate".into())
-            .spawn(move || run_scheduler(rx, sink, engine_factory, dropped2, engine))
+            .spawn(move || run_scheduler(inbox, ev_rx, sink, engine_factory, engine))
             .expect("spawn translate scheduler");
         Self {
             tx: Some(tx),
@@ -104,14 +186,11 @@ impl TranslateDispatcher {
     }
 
     /// 供 AsrEventSink 使用的入队端克隆（final → 翻译）
-    pub fn new_feeder(&self) -> mpsc::Sender<TranslationRequest> {
-        self.tx
-            .as_ref()
-            .expect("dispatcher alive")
-            .clone()
+    pub fn new_feeder(&self) -> TranslationSender {
+        self.tx.as_ref().expect("dispatcher alive").clone()
     }
 
-    /// final 行入队（有界约束在调度线程内执行：深 2 丢最旧）
+    /// final 行入队。入口满时立即丢弃最旧的等待句，保留正在翻译的句子。
     pub fn enqueue(&self, req: TranslationRequest) {
         if let Some(tx) = self.tx.as_ref() {
             let _ = tx.send(req);
@@ -137,7 +216,9 @@ impl TranslateDispatcher {
 
     /// 停止（幂等；Drop 自动调用）。调度线程退出 → 引擎线程收断流 → 权重释放。
     pub fn stop(&mut self) {
-        self.tx.take();
+        if let Some(inbox) = self.tx.take().and_then(|tx| tx.0.upgrade()) {
+            inbox.close();
+        }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -152,17 +233,18 @@ impl Drop for TranslateDispatcher {
 
 /// 调度线程主循环（per-engine 超时：云档 5.5s / 本地档 2.5s，EngineKind::timeout）
 fn run_scheduler<T, F>(
-    rx: mpsc::Receiver<TranslationRequest>,
+    inbox: Arc<Inbox>,
+    ev_rx: mpsc::Receiver<WorkerEvent>,
     sink: Arc<dyn TranslateSink>,
     engine_factory: F,
-    dropped: Arc<std::sync::atomic::AtomicU64>,
     engine: EngineKind,
 ) where
     T: Translator + Send + 'static,
     F: FnOnce() -> Result<T, TranslateError> + Send + Clone + 'static,
 {
     // emit 转发线程
-    let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+    let ev_tx = &inbox.events;
+    let dropped = &inbox.dropped;
     {
         let sink = Arc::clone(&sink);
         let _ = thread::Builder::new()
@@ -172,7 +254,12 @@ fn run_scheduler<T, F>(
                     match ev {
                         WorkerEvent::Done(p) => sink.subtitle_updated(p),
                         WorkerEvent::Error(p) => sink.error(p),
-                        WorkerEvent::Dropped { line_id, reason } => sink.dropped(&line_id, reason),
+                        WorkerEvent::Dropped { line_id, reason } => {
+                            if reason == "queue-overflow" {
+                                log::warn!("translate queue overflow, drop line {line_id}");
+                            }
+                            sink.dropped(&line_id, reason);
+                        }
                         WorkerEvent::Degraded { hint } => sink.error(ErrorPayload {
                             code: "translate-degraded".into(),
                             user_hint: hint,
@@ -188,8 +275,6 @@ fn run_scheduler<T, F>(
             });
     }
 
-    let mut queue: std::collections::VecDeque<TranslationRequest> =
-        std::collections::VecDeque::with_capacity(QUEUE_DEPTH);
     let mut consecutive_timeouts: u32 = 0;
     let mut degraded = false;
     let mut last_probe = Instant::now();
@@ -201,54 +286,13 @@ fn run_scheduler<T, F>(
     let mut init_pending = true;
     let mut init_err_reported = false;
 
-    // 急切启动引擎线程（冷加载前置；失败不致命——首句会走 respawn 路径重试）
+    // 急切启动引擎线程。初始化失败通过首个需要翻译的任务报告，下句重建。
     if let Some((tx, init_rx)) = spawn_engine_thread::<T, F>(engine_factory.clone()) {
         engine_tx = Some(tx);
         engine_init_rx = Some(init_rx);
     }
 
-    'outer: loop {
-        // 取下一句。所有请求统一收敛进 queue 并维持有界（深 QUEUE_DEPTH 丢最旧）：
-        // ① 非阻塞 drain rx → push + 超深丢最旧；② queue 空 → 阻塞 recv（同样过界检查）
-        let req = loop {
-            let mut got_new = false;
-            while let Ok(r) = rx.try_recv() {
-                got_new = true;
-                queue.push_back(r);
-            }
-            if got_new {
-                while queue.len() > QUEUE_DEPTH {
-                    if let Some(old) = queue.pop_front() {
-                        dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        log::warn!("translate queue overflow, drop line {}", old.line_id);
-                        let _ = ev_tx.send(WorkerEvent::Dropped {
-                            line_id: old.line_id,
-                            reason: "queue-overflow",
-                        });
-                    }
-                }
-            }
-            if let Some(r) = queue.pop_front() {
-                break r;
-            }
-            match rx.recv() {
-                Ok(r) => {
-                    queue.push_back(r);
-                    while queue.len() > QUEUE_DEPTH {
-                        if let Some(old) = queue.pop_front() {
-                            dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            log::warn!("translate queue overflow, drop line {}", old.line_id);
-                            let _ = ev_tx.send(WorkerEvent::Dropped {
-                                line_id: old.line_id,
-                                reason: "queue-overflow",
-                            });
-                        }
-                    }
-                }
-                Err(_) => break 'outer,
-            }
-        };
-
+    while let Some(req) = inbox.next() {
         // 同语言确定性短路（P1 修复）：源=目标无需翻译，直接回填原文。
         // 取代旧提示词逃逸口（"already in X, output as is"）——不再让模型猜方向，
         // 且零引擎开销零延迟（不懒加载模型、零外发）
@@ -316,7 +360,10 @@ fn run_scheduler<T, F>(
                     reply_tx,
                 });
             if send_result.is_err() {
-                // 引擎线程已退出（上次 init 失败）→ 重建后重发
+                // 异常断连也遵守重试上限，避免在故障中反复创建线程。
+                if attempt > MAX_RETRY {
+                    break 'attempts Err(TranslateError::EmbeddedInit("engine disconnected".into()));
+                }
                 match spawn_engine_thread::<T, F>(engine_factory.clone()) {
                     Some((tx, init_rx)) => {
                         engine_tx = Some(tx);
@@ -416,7 +463,7 @@ fn run_scheduler<T, F>(
             }
             Err(TranslateError::EmbeddedInit(d)) => {
                 // 引擎线程 init 失败已退出（engine_tx 失效）：报错一次；本句丢弃；
-                // 下句走 send 失败 → respawn 路径重建重试（模型修复后自愈）
+                // 下句检测到 engine_tx 为空后重建引擎。
                 engine_tx.take();
                 engine_init_rx.take();
                 if !init_err_reported {
@@ -459,7 +506,7 @@ enum EngineInitEvent {
 
 /// spawn 引擎线程：**启动即急切构建引擎**（Run #22：冷加载前置，不等首任务；
 /// GGUF+Metal 编译 ~10.5s 与字幕流解耦）；init 结果经 init 通道异步回报；
-/// init 失败时排空在途任务（如实回 Err，不等超时）后退出线程。
+/// init 失败时向首个任务返回错误，或在调度器关闭时退出。
 fn spawn_engine_thread<T, F>(
     engine_factory: F,
 ) -> Option<(mpsc::Sender<EngineJob>, mpsc::Receiver<EngineInitEvent>)>
@@ -482,8 +529,9 @@ where
                 }
                 Err(err) => {
                     let _ = init_tx.send(EngineInitEvent::Failed(err.to_string()));
-                    // 已入队未处理的任务如实回错（EmbeddedInit 路径），不等超时
-                    while let Ok(job) = rx.try_recv() {
+                    // 调度器每次只发一条。提前加载可能先于首句失败，若此时用
+                    // try_recv 会让首句随机走断连重试，吞掉错误。等待首句或发送端关闭。
+                    if let Ok(job) = rx.recv() {
                         let _ = job.reply_tx.send(Err(TranslateError::EmbeddedInit(
                             err.to_string(),
                         )));
@@ -559,6 +607,135 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         cond()
+    }
+
+    struct FrozenFirst {
+        started: mpsc::Sender<String>,
+        resume: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl Translator for FrozenFirst {
+        fn translate(&mut self, req: &TranslationRequest) -> Result<String, TranslateError> {
+            self.started.send(req.line_id.clone()).unwrap();
+            if req.line_id == "running" {
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+            }
+            Ok(req.text.clone())
+        }
+
+        fn name(&self) -> &'static str {
+            "frozen-first"
+        }
+    }
+
+    #[test]
+    fn ingress_keeps_only_latest_two_while_engine_is_frozen() {
+        let s = sink();
+        let (started, calls) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut d = TranslateDispatcher::start(EngineKind::Embedded, s.clone(), move || {
+            Ok(FrozenFirst {
+                started,
+                resume: gate,
+            })
+        });
+        let tx = d.new_feeder();
+        tx.send(req("running")).unwrap();
+        assert_eq!(
+            calls.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "running"
+        );
+        // 两种入口共享同一个等待队列。翻译尚未返回时，溢出计数就必须可见。
+        for n in 0..64 {
+            let r = req(&n.to_string());
+            if n % 2 == 0 {
+                d.enqueue(r);
+            } else {
+                tx.send(r).unwrap();
+            }
+        }
+        assert_eq!(d.dropped_count(), 62);
+        assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let inbox = tx.0.upgrade().unwrap();
+        {
+            let pending = inbox.pending.lock().unwrap();
+            assert_eq!(pending.requests.len(), QUEUE_DEPTH);
+            assert_eq!(pending.requests[0].line_id, "62");
+            assert_eq!(pending.requests[1].line_id, "63");
+        }
+
+        // 冻结首句时请求关闭。入口关闭后立即拒绝旧发送端，已接受的三句仍要完成。
+        let (done, ended) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            d.stop();
+            let _ = done.send(d.dropped_count());
+        });
+        {
+            let (pending, _) = inbox
+                .wake
+                .wait_timeout_while(inbox.pending.lock().unwrap(), Duration::from_secs(1), |p| {
+                    !p.closed
+                })
+                .unwrap();
+            assert!(pending.closed);
+        }
+        assert!(tx.send(req("late")).is_err());
+        assert_eq!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
+        resume.send(()).unwrap();
+        assert_eq!(ended.recv_timeout(Duration::from_secs(2)).unwrap(), 62);
+        shutdown.join().unwrap();
+        drop(inbox);
+        assert!(tx.0.upgrade().is_none());
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["62", "63"]);
+        assert!(wait_for(|| s.updated.lock().unwrap().len() == 3, 2));
+        assert_eq!(
+            s.updated
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>(),
+            ["running", "62", "63"]
+        );
+        assert_eq!(
+            *s.drops.lock().unwrap(),
+            (0..62).map(|i| i.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ingress_stop_does_not_depend_on_dropping_old_feeders() {
+        let s = sink();
+        let mut d = TranslateDispatcher::start(EngineKind::Embedded, s.clone(), || {
+            Ok(crate::translate::tests_support::EchoTranslator {
+                calls: Arc::new(AtomicUsize::new(0)),
+                delay: Duration::ZERO,
+            })
+        });
+        let old = d.new_feeder();
+        let other = old.clone();
+        let (done, ended) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            d.stop();
+            d.stop();
+            let _ = done.send(d.status_json());
+        });
+        let status = ended
+            .recv_timeout(Duration::from_secs(2))
+            .expect("旧发送端不应阻塞关闭");
+        assert_eq!(status["alive"], false);
+        shutdown.join().unwrap();
+        assert_eq!(old.send(req("late")).unwrap_err().0.line_id, "late");
+        assert!(other.send(req("also-late")).is_err());
+        assert!(
+            wait_for(|| Arc::strong_count(&s) == 1, 2),
+            "旧发送端不应持有订阅"
+        );
     }
 
     #[test]
@@ -686,6 +863,29 @@ mod tests {
     }
 
     #[test]
+    fn eager_failure_before_first_request_is_not_a_disconnect() {
+        let (tx, init) = spawn_engine_thread::<crate::translate::tests_support::EchoTranslator, _>(
+            || Err(TranslateError::EmbeddedInit("missing model".into())),
+        )
+        .unwrap();
+        // Enforce the failing interleaving explicitly, without relying on a scheduler delay.
+        assert!(matches!(
+            init.recv_timeout(Duration::from_secs(2)),
+            Ok(EngineInitEvent::Failed(_))
+        ));
+        let (reply_tx, reply) = mpsc::sync_channel(1);
+        tx.send(EngineJob {
+            request: req("first"),
+            reply_tx,
+        })
+        .unwrap();
+        assert!(matches!(
+            reply.recv_timeout(Duration::from_secs(2)),
+            Ok(Err(TranslateError::EmbeddedInit(detail))) if detail.contains("missing model")
+        ));
+    }
+
+    #[test]
     fn engine_init_failure_reports_once_and_recovers() {
         let s = sink();
         // 工厂：第一次失败（eager init 在 dispatcher 启动时就烧掉这次失败），
@@ -708,10 +908,10 @@ mod tests {
             },
         );
         d.enqueue(req("a"));
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(wait_for(|| !s.drops.lock().unwrap().is_empty(), 5));
         d.enqueue(req("b"));
         assert!(
-            wait_for(|| !s.updated.lock().unwrap().is_empty(), 5),
+            wait_for(|| s.updated.lock().unwrap().iter().any(|line| line.id == "b"), 5),
             "第二次应成功回填"
         );
         assert!(

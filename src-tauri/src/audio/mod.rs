@@ -1,9 +1,10 @@
 //! 音频捕获层：AudioSource trait + 源工厂（架构 3. 文件列表）。
 //!
 //! 所有源收敛到统一输出格式：**PCM f32 / 16kHz / mono**（工程约定）。
-//! T02 主链路 = CoreAudio Process Tap（tap.rs，零 TCC 弹窗）；
-//! 麦克风（mic.rs）与 SCK 兜底（sck.rs）按架构排期（sck 为可编译开关）。
+//! 系统声音使用 Core Audio Process Tap，首次需要系统音频录制许可。
+//! 仅显式选择麦克风时才会启动麦克风输入。
 
+mod io;
 pub mod mic;
 pub mod resample;
 pub mod sck;
@@ -37,6 +38,9 @@ pub enum AudioError {
     /// 设备 IO 启动失败
     #[error("启动音频设备失败: {0}")]
     DeviceStart(String),
+    /// 麦克风权限错误，区分用户拒绝、系统限制和等待超时。
+    #[error("{0}")]
+    MicAccess(String),
     /// 无可用输入设备（麦克风场景）
     #[error("未找到可用的输入设备")]
     NoInputDevice,
@@ -52,6 +56,7 @@ impl AudioError {
             AudioError::TapCreate(_) => "audio-tap-create-failed",
             AudioError::AggregateCreate(_) => "audio-aggregate-create-failed",
             AudioError::DeviceStart(_) => "audio-device-start-failed",
+            AudioError::MicAccess(_) => "mic-access",
             AudioError::NoInputDevice => "audio-no-input-device",
             AudioError::Stopped => "audio-stopped",
         }
@@ -61,9 +66,11 @@ impl AudioError {
     pub fn user_hint(&self) -> String {
         match self {
             AudioError::TapCreate(_) | AudioError::AggregateCreate(_) => {
-                "系统音频捕获启动失败，请重试；若持续失败请重启系统后重试".into()
+                "系统音频捕获失败，请在系统设置的「隐私与安全性」中检查系统音频录制权限后重试"
+                    .into()
             }
             AudioError::DeviceStart(_) => "音频设备启动失败，请检查系统声音输出设备".into(),
+            AudioError::MicAccess(hint) => hint.clone(),
             AudioError::NoInputDevice => "未检测到麦克风，请连接麦克风后重试".into(),
             AudioError::Stopped => "字幕捕获已停止".into(),
         }
@@ -140,7 +147,10 @@ mod tests {
     #[test]
     fn error_codes_are_stable() {
         // 前端按 code 分错误引导，防误改
-        assert_eq!(AudioError::TapCreate("x".into()).code(), "audio-tap-create-failed");
+        assert_eq!(
+            AudioError::TapCreate("x".into()).code(),
+            "audio-tap-create-failed"
+        );
         assert_eq!(AudioError::NoInputDevice.code(), "audio-no-input-device");
         assert_eq!(AudioError::Stopped.code(), "audio-stopped");
     }

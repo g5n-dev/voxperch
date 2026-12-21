@@ -4,6 +4,7 @@
 //! 工程约定（架构“ASR 层约定”）：partial 事件不上屏以外的任何副作用（不写库、
 //! 不送翻译）；只有 final 触发入库与翻译，避免半成品污染历史与译文。
 
+pub mod service;
 pub mod system;
 pub mod whisper;
 pub mod whisper_model;
@@ -19,6 +20,7 @@ pub enum AsrMode {
     SystemOnDevice,
     /// whisper 高精度档（M2，占位）
     Whisper,
+    Service,
 }
 
 impl AsrMode {
@@ -27,6 +29,7 @@ impl AsrMode {
             AsrMode::SystemAuto => "system-auto",
             AsrMode::SystemOnDevice => "system-ondevice",
             AsrMode::Whisper => "whisper",
+            AsrMode::Service => "service",
         }
     }
 
@@ -35,6 +38,7 @@ impl AsrMode {
             "system-auto" => Some(AsrMode::SystemAuto),
             "system-ondevice" => Some(AsrMode::SystemOnDevice),
             "whisper" => Some(AsrMode::Whisper),
+            "service" => Some(AsrMode::Service),
             _ => None,
         }
     }
@@ -52,6 +56,8 @@ pub enum AsrError {
     /// onDeviceOnly 但语言不支持本机识别
     #[error("语言 {0} 不支持本机识别（需下载语言资产或切 whisper 档）")]
     NotOnDevice(String),
+    #[error("本机语音识别未能启动")]
+    SessionStartFailed,
     /// 识别会话运行期错误（Speech 框架回调 error）
     #[error("识别会话错误: {0}")]
     SessionFailed(String),
@@ -67,6 +73,8 @@ pub enum AsrError {
     /// whisper 转录运行期错误
     #[error("whisper 转录失败: {0}")]
     WhisperSession(String),
+    #[error("音频转写服务错误: {0}")]
+    AudioService(&'static str),
 }
 
 impl AsrError {
@@ -76,11 +84,13 @@ impl AsrError {
             AsrError::NotAuthorized(_) => "speech-permission-denied",
             AsrError::UnsupportedLocale(_) => "asr-unsupported-locale",
             AsrError::NotOnDevice(_) => "asr-locale-not-ondevice",
+            AsrError::SessionStartFailed => "asr-start-failed",
             AsrError::SessionFailed(_) => "asr-session-failed",
             AsrError::UnknownCode(_) => "asr-unknown",
             AsrError::Stopped => "asr-stopped",
             AsrError::WhisperInit(_) => "whisper-init-failed",
             AsrError::WhisperSession(_) => "whisper-transcribe-failed",
+            AsrError::AudioService(_) => "audio-service-failed",
         }
     }
 
@@ -88,7 +98,7 @@ impl AsrError {
     pub fn user_hint(&self) -> String {
         match self {
             AsrError::NotAuthorized(_) => {
-                "请到 系统设置 → 隐私与安全性 → 语音识别 开启 Live Subtitles 权限后重试".into()
+                "请到 系统设置 → 隐私与安全性 → 语音识别 开启 VoxPerch 权限后重试".into()
             }
             AsrError::UnsupportedLocale(l) => {
                 format!("系统语音识别不支持 {l}，请在设置页切换识别语言")
@@ -96,6 +106,7 @@ impl AsrError {
             AsrError::NotOnDevice(l) => format!(
                 "{l} 暂不支持本机识别：可在 系统设置 → 键盘 → 听写 中下载语言资产，或切换 whisper 高精度档"
             ),
+            AsrError::SessionStartFailed => "本机语音识别未能启动，请确认识别语言已安装，或切换语言后重试。".into(),
             AsrError::SessionFailed(_) => "识别会话异常，正在自动恢复…（多次出现请重启应用）".into(),
             AsrError::UnknownCode(_) => "识别内部错误，请重试或重启应用".into(),
             AsrError::Stopped => "字幕识别已停止".into(),
@@ -103,6 +114,7 @@ impl AsrError {
                 format!("whisper 高精度档启动失败：{d}（请确认模型已下载完整）")
             }
             AsrError::WhisperSession(_) => "whisper 转译失败，本段已跳过".into(),
+            AsrError::AudioService(reason) => (*reason).into(),
         }
     }
 }

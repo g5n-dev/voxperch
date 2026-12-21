@@ -1,0 +1,33 @@
+plugins { id 'com.android.application' }
+
+def portable = rootProject.file('../../dist-portable')
+android {
+    namespace 'com.frank.voxperch'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.frank.voxperch'
+        minSdk 33
+        targetSdk 35
+        versionCode 9
+        versionName '0.6.3'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets.main.assets.srcDir portable
+    packaging.jniLibs.useLegacyPackaging = true
+}
+
+tasks.named('preBuild').configure {
+    doFirst {
+        if (!new File(portable, 'index.html').isFile()) {
+            throw new GradleException('缺少 dist-portable/index.html。请在项目根目录构建便携版前端。')
+        }
+    }
+}
+dependencies {
+    implementation 'com.google.mlkit:translate:17.0.3'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+}

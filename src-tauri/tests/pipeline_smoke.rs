@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use live_subtitles_lib::audio::{create_source, SourceKind};
-use live_subtitles_lib::events::AudioLevelPayload;
-use live_subtitles_lib::pipeline::backpressure::TranslateSink;
-use live_subtitles_lib::pipeline::{EventSink, Pipeline};
+use voxperch_lib::audio::{create_source, SourceKind};
+use voxperch_lib::events::AudioLevelPayload;
+use voxperch_lib::pipeline::backpressure::TranslateSink;
+use voxperch_lib::pipeline::{EventSink, Pipeline};
 
 struct LevelCounter {
     count: AtomicUsize,
@@ -21,8 +21,8 @@ struct LevelCounter {
 struct NoopTranslate;
 
 impl TranslateSink for NoopTranslate {
-    fn subtitle_updated(&self, _p: live_subtitles_lib::events::SubtitleUpdatedPayload) {}
-    fn error(&self, _p: live_subtitles_lib::events::ErrorPayload) {}
+    fn subtitle_updated(&self, _p: voxperch_lib::events::SubtitleUpdatedPayload) {}
+    fn error(&self, _p: voxperch_lib::events::ErrorPayload) {}
     fn dropped(&self, _id: &str, _reason: &str) {}
 }
 
@@ -34,10 +34,10 @@ impl EventSink for LevelCounter {
             *m = p.level;
         }
     }
-    fn heartbeat(&self, _p: live_subtitles_lib::events::HeartbeatPayload) {}
-    fn subtitle_partial(&self, _p: live_subtitles_lib::events::SubtitlePartialPayload) {}
-    fn subtitle_line(&self, _p: live_subtitles_lib::events::SubtitleLinePayload) {}
-    fn error(&self, _p: live_subtitles_lib::events::ErrorPayload) {}
+    fn heartbeat(&self, _p: voxperch_lib::events::HeartbeatPayload) {}
+    fn subtitle_partial(&self, _p: voxperch_lib::events::SubtitlePartialPayload) {}
+    fn subtitle_line(&self, _p: voxperch_lib::events::SubtitleLinePayload) {}
+    fn error(&self, _p: voxperch_lib::events::ErrorPayload) {}
 }
 
 #[test]
@@ -53,24 +53,24 @@ fn pipeline_level_events_real_audio() {
         fn audio_level(&self, p: AudioLevelPayload) {
             self.0.audio_level(p)
         }
-        fn heartbeat(&self, p: live_subtitles_lib::events::HeartbeatPayload) {
+        fn heartbeat(&self, p: voxperch_lib::events::HeartbeatPayload) {
             self.0.heartbeat(p)
         }
-        fn subtitle_partial(&self, p: live_subtitles_lib::events::SubtitlePartialPayload) {
+        fn subtitle_partial(&self, p: voxperch_lib::events::SubtitlePartialPayload) {
             self.0.subtitle_partial(p)
         }
-        fn subtitle_line(&self, p: live_subtitles_lib::events::SubtitleLinePayload) {
+        fn subtitle_line(&self, p: voxperch_lib::events::SubtitleLinePayload) {
             self.0.subtitle_line(p)
         }
-        fn error(&self, p: live_subtitles_lib::events::ErrorPayload) {
+        fn error(&self, p: voxperch_lib::events::ErrorPayload) {
             self.0.error(p)
         }
     }
 
     let mut source = create_source(SourceKind::System);
     let translate_sink: Arc<dyn TranslateSink> = Arc::new(NoopTranslate);
-    let engine_factory: live_subtitles_lib::pipeline::backpressure::EngineFactory =
-        Box::new(|_e, _s| Err(live_subtitles_lib::translate::TranslateError::Cancelled));
+    let engine_factory: voxperch_lib::pipeline::backpressure::EngineFactory =
+        Box::new(|_e, _s| Err(voxperch_lib::translate::TranslateError::Cancelled));
     let mut pipeline = Pipeline::start(
         source.as_mut(),
         Box::new(S(s2)),

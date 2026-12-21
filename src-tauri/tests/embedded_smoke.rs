@@ -11,8 +11,8 @@
 
 use std::time::Instant;
 
-use live_subtitles_lib::translate::embedded::{resolve_model_path, EmbeddedTranslator};
-use live_subtitles_lib::translate::{TranslationRequest, Translator};
+use voxperch_lib::translate::embedded::{resolve_model_path, EmbeddedTranslator};
+use voxperch_lib::translate::{TranslationRequest, Translator};
 
 fn req(text: &str, source_lang: &str, target_lang: &str) -> TranslationRequest {
     TranslationRequest {

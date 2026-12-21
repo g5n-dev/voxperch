@@ -27,6 +27,7 @@ pub trait HistoryStore: Send + Sync + 'static {
 
 /// 历史行（查询/导出用）
 #[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
     pub id: String,
     /// ISO 8601 UTC（final 定稿时刻）
@@ -53,5 +54,36 @@ impl HistoryError {
         match self {
             Self::Db(_) => "字幕历史暂不可用（不影响实时字幕）".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, to_value};
+
+    #[test]
+    fn history_rows_match_live_subtitle_keys_after_translation() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        let mut line = SubtitleLinePayload {
+            id: "a".into(),
+            ts: "2026-12-18T12:00:00Z".into(),
+            source_text: "Hello".into(),
+            translated_text: None,
+        };
+        db.insert_line(&line).unwrap();
+        assert_eq!(
+            to_value(db.recent(1, 0).unwrap()).unwrap(),
+            json!([{"id":"a", "ts":line.ts, "sourceText":"Hello"}])
+        );
+        let update = SubtitleUpdatedPayload {
+            id: line.id.clone(),
+            translated_text: "你好".into(),
+        };
+        db.update_translation(&update).unwrap();
+        line.translated_text = Some(update.translated_text);
+        let rows = to_value(db.recent(1, 0).unwrap()).unwrap();
+        assert_eq!(rows[0]["translatedText"], "你好");
+        assert_eq!(rows[0], to_value(line).unwrap());
     }
 }

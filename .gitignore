@@ -20,3 +20,14 @@ dist/
 # 模型权重（~1GB，不入库；获取方式见 src-tauri/models/fetch-model.sh）
 src-tauri/models/*.gguf
 src-tauri/models/*.gguf.part
+/dist-portable/
+
+# Windows / Android 构建产物（各 port 目录内另有本地 .gitignore，此处兜底）
+ports/**/bin/
+ports/**/obj/
+ports/**/build/
+ports/**/.gradle/
+ports/android/local.properties
+ports/android/**/*.iml
+ports/android/**/*.jks
+ports/android/**/*.keystore

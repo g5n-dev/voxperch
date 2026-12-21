@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use live_subtitles_lib::audio::{create_source, TARGET_RATE};
+use voxperch_lib::audio::{create_source, TARGET_RATE};
 
 #[test]
 #[ignore] // 需要真实音频输出设备，CI/无头环境跳过
 fn tap_smoke_real_audio() {
-    let mut source = create_source(live_subtitles_lib::audio::SourceKind::System);
+    let mut source = create_source(voxperch_lib::audio::SourceKind::System);
     let capture = source.start().expect("tap start");
     let stop_flag = Arc::new(AtomicBool::new(false));
 

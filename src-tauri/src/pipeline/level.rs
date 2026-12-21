@@ -18,6 +18,8 @@ pub struct LevelDetector {
     /// 自上次产出后的平方和与帧数（RMS 分子分母）
     sum_squares: f64,
     frames: u64,
+    window_seconds: f64,
+    last_level: f32,
     /// 累计静音时长（诊断）
     silent_seconds_total: f64,
     /// 累计音频时长
@@ -36,6 +38,8 @@ impl LevelDetector {
             last_emit: None,
             sum_squares: 0.0,
             frames: 0,
+            window_seconds: 0.0,
+            last_level: 0.0,
             silent_seconds_total: 0.0,
             audio_seconds_total: 0.0,
         }
@@ -43,7 +47,11 @@ impl LevelDetector {
 
     /// 喂入 16k mono 帧；返回 Some(level) 表示到达节流点应推送事件
     pub fn push(&mut self, samples: &[f32], rate: usize) -> Option<f32> {
+        if samples.is_empty() || rate == 0 {
+            return None;
+        }
         let dur = samples.len() as f64 / rate as f64;
+        self.window_seconds += dur;
         self.audio_seconds_total += dur;
         for &s in samples {
             self.sum_squares += (s as f64) * (s as f64);
@@ -59,13 +67,15 @@ impl LevelDetector {
             return None;
         }
         self.last_emit = Some(now);
-        Some(self.current_level())
+        // 每次推送后独立开窗，避免播放越久，静音时电平回落越慢。
+        self.last_level = self.take_level();
+        Some(self.last_level)
     }
 
     /// 当前窗口 RMS（0.0–1.0，钳制）
     pub fn current_level(&self) -> f32 {
         if self.frames == 0 {
-            return 0.0;
+            return self.last_level;
         }
         let rms = (self.sum_squares / self.frames as f64).sqrt() as f32;
         rms.clamp(0.0, 1.0)
@@ -77,9 +87,10 @@ impl LevelDetector {
         self.sum_squares = 0.0;
         self.frames = 0;
         if lvl < SILENCE_RMS_THRESHOLD {
-            // 按窗口时长近似累计静音
-            self.silent_seconds_total += 0.05;
+            self.silent_seconds_total += self.window_seconds;
         }
+        self.window_seconds = 0.0;
+        self.last_level = 0.0;
         lvl
     }
 
@@ -104,6 +115,16 @@ mod tests {
     use super::*;
 
     const RATE: usize = 16_000;
+
+    #[test]
+    fn silence_after_speech_does_not_retain_previous_level() {
+        let mut d = LevelDetector::new();
+        assert_eq!(d.push(&[0.5; RATE], RATE), Some(0.5));
+        d.last_emit = Some(Instant::now() - LEVEL_EMIT_INTERVAL);
+        assert_eq!(d.push(&[0.0; RATE / 10], RATE), Some(0.0));
+        assert!(d.is_silent());
+        assert!((d.silent_seconds() - 0.1).abs() < 1e-6);
+    }
 
     #[test]
     fn silence_yields_zero() {
